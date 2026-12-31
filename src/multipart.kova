@@ -8,6 +8,20 @@ import std.http.server.{header_value}
 import std.http.wire.{HttpBodyReader}
 import std.text.{byte_at, byte_len, byte_slice, split_once, to_lower, trim}
 
+@no_suspend
+extern "C" fn memcpy(dst: usize, src: usize, n: i64) -> usize
+
+// Ownership-exact move-out of Option[HttpBodyReader] leaving None in `slot`
+// so `read_block` updates can be written back without stale copies or drops.
+fn take_body_reader(slot: *mut Option[HttpBodyReader]) -> Option[HttpBodyReader] {
+    let bytes = builtin.size_of[Option[HttpBodyReader]]()
+    let empty: Option[HttpBodyReader] = None
+    let mut out: Option[HttpBodyReader] = None
+    let _ = unsafe { memcpy(builtin.addr(&out), builtin.addr(slot), bytes) }
+    let _ = unsafe { memcpy(builtin.addr(slot), builtin.addr(&empty), bytes) }
+    return move out
+}
+
 pub struct MultipartLimits {
     pub max_part_bytes: i64 = 8388608,
     pub max_parts: i64 = 64,
@@ -113,7 +127,7 @@ impl MultipartParser {
         if body.len() > limits.max_total_bytes { return Err(MultipartError.TooLarge) }
         let buffer = body.to_bytes() catch { return Err(MultipartError.ReadFailed) }
         return Ok(MultipartParser {
-            reader: reader, buffer: move buffer, pos: 0, marker: "\r\n--" + boundary,
+            reader: move reader, buffer: move buffer, pos: 0, marker: "\r\n--" + boundary,
             limits: limits, total: body.len(), parts: 0, part_bytes: 0,
             active: false, finished: false, eof: false,
         })
@@ -140,13 +154,21 @@ impl MultipartParser {
                 n = unsafe { (*reader).read_block(mut self.buffer, ByteSize.b(builtin.lossy_to[u64](cap))) } catch {
                     return Err(MultipartError.ReadFailed)
                 }
-            } else if let Some(mut source) = self.reader {
-                n = source.read_block(mut self.buffer, ByteSize.b(builtin.lossy_to[u64](cap))) catch {
-                    return Err(MultipartError.ReadFailed)
-                }
             } else {
-                self.eof = true
-                break
+                let taken = take_body_reader(unsafe { builtin.ptr_cast[*mut Option[HttpBodyReader]](&self.reader) })
+                match move taken {
+                    Some(mut source) => {
+                        let read_res = source.read_block(mut self.buffer, ByteSize.b(builtin.lossy_to[u64](cap)))
+                        self.reader = Some(move source)
+                        n = read_res catch {
+                            return Err(MultipartError.ReadFailed)
+                        }
+                    },
+                    None => {
+                        self.eof = true
+                        break
+                    },
+                }
             }
             if n == 0 { self.eof = true }
             if n > left {

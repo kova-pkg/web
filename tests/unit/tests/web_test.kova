@@ -5,6 +5,9 @@
 package web_unit_test
 
 import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.http.server.{HttpServer}
+import std.net.{TcpStream}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.sync.{Mutex}
 import std.http.sse.{SseStream, SseEvent}
@@ -14,7 +17,7 @@ import std.tls.{TlsStream}
 import std.validate.{validate, Validate, ValidationErrors}
 import web
 import web.{
-    MultipartLimits, MultipartError, StaticConfig, WsConn,
+    MultipartParser, MultipartLimits, MultipartError, StaticConfig, WsConn,
     AccessLog, AccessLogEntry, BodyLimit, ConcurrencyLimiter, Cors, Ctx, JsonBody, Next,
     Recovery, RequestId, Response, RouteParams, Router, Timeout, TlsConfig, WebError,
 }
@@ -571,4 +574,90 @@ fn test_stream_routes() {
     assert_msg(sse.status == 200 && sse.content_type == "text/event-stream", "event stream")
     let post = app.handle_ctx(web.Ctx.test_request("POST", "/events", "", "", ""))
     assert_msg(post.status == 405, "method")
+}
+
+@test("MultipartParser.open with owned HttpBodyReader persists consumption state across refills")
+fn test_multipart_owned_reader_refills() {
+    let server = HttpServer.bind_loopback() catch {
+        assert_msg(false, "bind loopback")
+        return
+    }
+    let port = server.port()
+    let mut client = TcpStream.connect("127.0.0.1", port) catch {
+        assert_msg(false, "connect loopback")
+        return
+    }
+    defer client.close()
+
+    // Payload > 24 KiB forces multiple 8192-byte refills plus closing delimiter EOF check.
+    let mut payload = Bytes.new()
+    let mut p_idx = 0
+    while p_idx < 24576 {
+        payload.push_byte(builtin.truncate[u8](65 + (p_idx % 26))) catch {
+            assert_msg(false, "payload push")
+            return
+        }
+        p_idx += 1
+    }
+    let part_head = "--xyz\r\nContent-Disposition: form-data; name=\"blob\"\r\n\r\n"
+    let part_tail = "\r\n--xyz--\r\n"
+    let body_len = byte_len(part_head) + payload.len() + byte_len(part_tail)
+    let req_head = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=xyz\r\nContent-Length: " +
+        fmt_i64(body_len) + "\r\nConnection: close\r\n\r\n"
+
+    let mut wire = Bytes.new()
+    wire.append_str(req_head) catch { assert_msg(false, "req head"); return }
+    wire.append_str(part_head) catch { assert_msg(false, "part head"); return }
+    wire.append_bytes(payload.as_slice()) catch { assert_msg(false, "part body"); return }
+    wire.append_str(part_tail) catch { assert_msg(false, "part tail"); return }
+    let wire_text = wire.to_str() catch { assert_msg(false, "wire str"); return }
+    client.send(wire_text) catch { assert_msg(false, "client send"); return }
+
+    let conn = server.accept_conn() catch {
+        assert_msg(false, "accept conn")
+        return
+    }
+    let next = conn.next_request_stream() catch {
+        assert_msg(false, "next_request_stream")
+        return
+    }
+    let Some(move req) = next else {
+        assert_msg(false, "missing request")
+        return
+    }
+    let mut parser = web.MultipartParser.open(
+        "multipart/form-data; boundary=xyz",
+        Some(move req.body),
+        "",
+        MultipartLimits {},
+    ) catch {
+        assert_msg(false, "parser open")
+        return
+    }
+    let first = parser.next_part() catch {
+        assert_msg(false, "next_part")
+        return
+    }
+    let Some(part) = first else {
+        assert_msg(false, "missing part")
+        return
+    }
+    assert_msg(part.name == "blob", "part name")
+
+    let mut total: i64 = 0
+    while true {
+        let chunk = parser.read_chunk() catch {
+            assert_msg(false, "read_chunk failed")
+            return
+        }
+        let Some(move data) = chunk else { break }
+        total += data.len()
+        data.drop()
+    }
+    assert_msg(total == 24576, "expected 24576 bytes, got " + fmt_i64(total))
+    let done = parser.next_part() catch {
+        assert_msg(false, "trailing next_part failed")
+        return
+    }
+    assert_msg(match done { None => true, _ => false }, "expected end of multipart stream")
 }
