@@ -11,12 +11,12 @@ import std.io.{read_append, write_buffer}
 import std.text.{split, trim, to_lower}
 import context
 
-pub type WsHandler = fn(Ctx, WsConn) -> void
-pub type SseHandler = fn(Ctx, SseStream) -> void
+pub type WsHandler = send sync fn(Ctx, mut WsConn) -> void
+pub type SseHandler = send sync fn(Ctx, mut SseStream) -> void
 
 fn stash_stream_ctx(ctx: Ctx) -> void {
     if let Some(slot) = ctx.stream_slot {
-        let mut saved = ctx
+        let mut saved = ctx.snapshot()
         saved.stream_slot = None
         unsafe { *slot = Some(saved) }
     }
@@ -138,7 +138,7 @@ fn serve_stream(move conn: HttpKeepAliveConn, action: StreamAction, ctx: Ctx, re
         defer head.drop()
         write_buffer(mut wire, mut head) catch { return }
         let mut socket = WsConn { wire: move wire, limit: limit }
-        handler(ctx, socket)
+        handler(ctx, mut socket)
     } else if action.kind == 2 {
         let Some(handler) = action.sse else { return }
         // SseStream.open creates a fresh response without middleware headers.
@@ -149,7 +149,7 @@ fn serve_stream(move conn: HttpKeepAliveConn, action: StreamAction, ctx: Ctx, re
         // Kova 0.5 SseStream wraps a single private HttpBodyWriter.
         let p = unsafe { builtin.ptr_cast[*mut SseStream](&writer) }
         let mut stream = unsafe { *p }
-        handler(ctx, stream)
+        handler(ctx, mut stream)
         stream.finish() catch {}
     }
 }

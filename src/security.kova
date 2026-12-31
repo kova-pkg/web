@@ -14,6 +14,7 @@ import std.http.server.{header_values}
 import std.net.address.{IpAddr, IpPrefix, AddrPort}
 import std.text.{byte_len, byte_slice, split_vec, split_once, trim, to_lower, starts_with, ends_with}
 
+@derive(Clone)
 pub struct SecurityHeaders {
     pub csp: String = "default-src 'self'; object-src 'none'; frame-ancestors 'none'",
     pub hsts: String = "max-age=31536000",
@@ -43,6 +44,7 @@ impl SecurityHeaders {
     }
 }
 
+@derive(Clone)
 pub struct CsrfGuard {
     pub cookie: String = "csrf",
     pub field: String = "_csrf",
@@ -68,6 +70,7 @@ impl CsrfGuard {
 }
 
 /// Comma-separated IP addresses and CIDRs. Invalid hops stop traversal.
+@derive(Clone)
 pub struct RealIp {
     trusted: String,
     source: String = "",
@@ -169,12 +172,16 @@ fn base64url(data: ByteString) -> String {
 
 fn decode_url(s: String) -> Option[ByteString] {
     let mut padded = replace_all(replace_all(s, "-", "+"), "_", "/")
-    while byte_len(padded) % 4 != 0 { padded = padded + "=" }
+    let remainder = byte_len(padded) % 4
+    if remainder == 1 { return None }
+    if remainder == 2 { padded = padded + "==" }
+    else if remainder == 3 { padded = padded + "=" }
     let data = base64_decode(padded) catch { return None }
     if base64url(data) != s { return None }
     return Some(data)
 }
 
+@derive(Clone)
 pub struct CookieJar {
     pub http_only: bool = true,
     pub secure: bool = true,
@@ -192,6 +199,7 @@ impl CookieJar {
 }
 
 /// Authenticated, readable payload. Use an independent random secret of at least 32 bytes.
+@derive(Clone)
 pub struct SignedCookie {
     name: String,
     key: String,
@@ -241,6 +249,7 @@ impl SignedCookie {
 
 /// Cookie-backed sessions. Store a non-secret identifier or public state.
 /// Expired and invalid cookies are anonymous. Clearing removes the browser copy.
+@derive(Clone)
 pub struct SessionStore {
     pub cookie: SignedCookie,
 }
@@ -266,6 +275,7 @@ impl SessionMiddleware {
 }
 
 /// OKP / Ed25519 public JWK, with unpadded base64url x.
+@derive(Clone)
 pub struct Jwk {
     pub kid: String,
     pub x: String,
@@ -280,6 +290,7 @@ impl Jwk {
 }
 
 /// Keep the backing key slice alive and immutable for the lifetime of the router.
+@derive(Clone)
 pub struct Jwks {
     pub keys: []Jwk,
 }
@@ -290,7 +301,7 @@ impl Jwks {
         for key in self.keys {
             if key.kid == kid {
                 if found != None { return None }
-                found = Some(key)
+                found = Some(Jwk { kid: key.kid, x: key.x })
             }
         }
         return found
@@ -336,6 +347,7 @@ fn jwt_key_id(encoded: String) -> Option[String] {
     return Some(kid)
 }
 
+@derive(Clone)
 pub struct JwtAuth {
     pub keys: Jwks,
     pub issuer: String,
@@ -363,7 +375,6 @@ impl JwtAuth {
                 if seen[i] == name { return false }
                 i += 1
             }
-            seen.push(name)
             if name == "exp" || name == "iat" || name == "nbf" {
                 let date = cursor.read_i64() catch { return false }
                 if name == "exp" { expires = now < date }
@@ -386,6 +397,7 @@ impl JwtAuth {
                     audience = value == self.audience
                 }
             } else { cursor.skip_value() catch { return false } }
+            seen.push(name)
         }
         cursor.expect_eof() catch { return false }
         return expires && issuer && audience

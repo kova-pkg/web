@@ -12,6 +12,7 @@ import std.text.{byte_len, contains}
 import std.time.{Duration}
 import std.tls.{TlsStream}
 import std.validate.{validate, Validate, ValidationErrors}
+import web
 import web.{
     MultipartLimits, MultipartError, StaticConfig, WsConn,
     AccessLog, AccessLogEntry, BodyLimit, ConcurrencyLimiter, Cors, Ctx, JsonBody, Next,
@@ -21,14 +22,14 @@ import std.fmt.{fmt_i64}
 
 @test("Ctx extractors handle params, query decoding, headers, cookies, body guard, and state")
 fn test_ctx_extractors_and_state() {
-    let mut ctx = Ctx.test_request(
+    let mut ctx = web.Ctx.test_request(
         "POST",
         "/api/v1/tasks/42",
         "status=in+progress&tag=a%20b&limit=25&active=true",
         "Host: localhost\r\nAuthorization: Bearer secret-1\r\nCookie: sid=abc123; theme=dark",
         "{\"title\":\"ship\"}"
     )
-    ctx = ctx.with_params(RouteParams.empty().push("id", "42").push("slug", "bad-int"))
+    ctx = ctx.with_params(web.RouteParams.empty().push("id", "42").push("slug", "bad-int"))
     ctx = ctx.with_state("user", "alice").with_state_i64("org_id", 77)
 
     assert_msg(ctx.method() == "POST", "method")
@@ -39,7 +40,7 @@ fn test_ctx_extractors_and_state() {
     let id_val = ctx.param_i64("id") catch _ { -1 }
     assert_eq(id_val, 42)
     assert_msg(match ctx.param_i64("slug") {
-        Err(WebError.BadRequest(_)) => true,
+        Err(web.WebError.BadRequest(_)) => true,
         _ => false,
     }, "invalid param_i64 returns BadRequest")
 
@@ -61,7 +62,7 @@ fn test_ctx_extractors_and_state() {
     let text = ctx.body_text(64) catch _ { "" }
     assert_msg(text == "{\"title\":\"ship\"}", "body_text within limit")
     assert_msg(match ctx.body_text(8) {
-        Err(WebError.PayloadTooLarge(_)) => true,
+        Err(web.WebError.PayloadTooLarge(_)) => true,
         _ => false,
     }, "body_text exceeding max_bytes returns 413")
 
@@ -71,7 +72,7 @@ fn test_ctx_extractors_and_state() {
 
 @test("Response builders and WebError JSON envelope format cleanly")
 fn test_response_and_web_error() {
-    let ok = Response.ok_json("{\"ok\":true}").with_header("X-Custom", "v1")
+    let ok = web.Response.ok_json("{\"ok\":true}").with_header("X-Custom", "v1")
     assert_eq(builtin.to[i64](ok.status), 200)
     assert_msg(ok.header("x-custom") == Some("v1"), "custom header lookup")
     assert_msg(ok.header("content-type") == Some("application/json; charset=utf-8"), "json content type")
@@ -80,14 +81,14 @@ fn test_response_and_web_error() {
     let safe = ok.with_header("X-Bad", "a\r\nInjected: 1")
     assert_msg(safe.header("x-bad") == None, "crlf header rejected")
 
-    let created = Response.created_json("{\"id\":1}")
+    let created = web.Response.created_json("{\"id\":1}")
     assert_eq(builtin.to[i64](created.status), 201)
 
-    let nc = Response.no_content()
+    let nc = web.Response.no_content()
     assert_eq(builtin.to[i64](nc.status), 204)
     assert_msg(nc.body == "", "no_content empty body")
 
-    let err_resp = Response.error(WebError.NotFound("task 9 not found"))
+    let err_resp = web.Response.error(web.WebError.NotFound("task 9 not found"))
     assert_eq(builtin.to[i64](err_resp.status), 404)
     assert_msg(contains(err_resp.body, "\"code\":\"not_found\""), "error code")
     assert_msg(contains(err_resp.body, "\"message\":\"task 9 not found\""), "error message")
@@ -95,14 +96,14 @@ fn test_response_and_web_error() {
 
 @test("Router supports :id, {id}, *wild, groups, capturing closures, 404, and 405 + Allow")
 fn test_router_groups_params_and_closures() {
-    let app = Router.new()
+    let app = web.Router.new()
     defer app.destroy()
 
     let hits = Mutex[i64].new(0)
     defer hits.destroy()
 
     let _ = app.get("/healthz", |_ctx: Ctx| -> Response {
-        return Response.ok_json("{\"status\":\"ok\"}")
+        return web.Response.ok_json("{\"status\":\"ok\"}")
     })
 
     // Capturing closure mutating shared Mutex state
@@ -110,7 +111,7 @@ fn test_router_groups_params_and_closures() {
         let next = hits.get() + 1
         let label = fmt_i64(next)
         hits.set(next)
-        return Response.ok_json("{\"count\":" + label + "}")
+        return web.Response.ok_json("{\"count\":" + label + "}")
     })
 
     // Literal vs param precedence + both :id and {id} syntaxes
@@ -120,79 +121,79 @@ fn test_router_groups_params_and_closures() {
         return next.run(tagged).with_header("X-Group", "v1")
     })
     let _ = v1.get("/tasks/special", |_ctx: Ctx| -> Response {
-        return Response.ok_text("literal-special")
+        return web.Response.ok_text("literal-special")
     })
     let _ = v1.get("/tasks/:id", |ctx: Ctx| -> Response {
         let id = ctx.param("id") ?? ""
         let grp = ctx.state("group") ?? ""
-        return Response.ok_text("colon:" + id + ":" + grp)
+        return web.Response.ok_text("colon:" + id + ":" + grp)
     })
     let _ = v1.patch("/tasks/{id}", |ctx: Ctx| -> Response {
         let id = ctx.param("id") ?? ""
-        return Response.ok_text("brace:" + id)
+        return web.Response.ok_text("brace:" + id)
     })
     let _ = v1.get("/files/*rest", |ctx: Ctx| -> Response {
         let rest = ctx.param("rest") ?? ""
-        return Response.ok_text("wild:" + rest)
+        return web.Response.ok_text("wild:" + rest)
     })
 
     // Nested sub-group inheriting parent prefix and middleware
     let mut admin = v1.group("/admin")
     admin = admin.use_middleware(|ctx: Ctx, next: Next| -> Response {
         if ctx.header("x-role") != Some("admin") {
-            return Response.error(WebError.Forbidden("admin role required"))
+            return web.Response.error(web.WebError.Forbidden("admin role required"))
         }
         return next.run(ctx)
     })
     let _ = admin.get("/users/{uid}/roles/:rid", |ctx: Ctx| -> Response {
         let uid = ctx.param("uid") ?? ""
         let rid = ctx.param("rid") ?? ""
-        return Response.ok_text(uid + "/" + rid)
+        return web.Response.ok_text(uid + "/" + rid)
     })
 
     // Public route unaffected by v1 group middleware
-    let r_health = app.handle_ctx(Ctx.test_request("GET", "/healthz", "", "", ""))
+    let r_health = app.handle_ctx(web.Ctx.test_request("GET", "/healthz", "", "", ""))
     assert_eq(builtin.to[i64](r_health.status), 200)
     assert_msg(r_health.header("x-group") == None, "public route has no group header")
 
     // Capturing closure state persists across requests
-    let c1 = app.handle_ctx(Ctx.test_request("POST", "/counter", "", "", ""))
-    let c2 = app.handle_ctx(Ctx.test_request("POST", "/counter", "", "", ""))
+    let c1 = app.handle_ctx(web.Ctx.test_request("POST", "/counter", "", "", ""))
+    let c2 = app.handle_ctx(web.Ctx.test_request("POST", "/counter", "", "", ""))
     assert_msg(c1.body == "{\"count\":1}", "first closure hit")
     assert_msg(c2.body == "{\"count\":2}", "second closure hit")
 
     // Literal beats :id
-    let r_lit = app.handle_ctx(Ctx.test_request("GET", "/api/v1/tasks/special", "", "", ""))
+    let r_lit = app.handle_ctx(web.Ctx.test_request("GET", "/api/v1/tasks/special", "", "", ""))
     assert_msg(r_lit.body == "literal-special", "literal precedence")
 
     // :id syntax + group middleware
-    let r_colon = app.handle_ctx(Ctx.test_request("GET", "/api/v1/tasks/99", "", "", ""))
+    let r_colon = app.handle_ctx(web.Ctx.test_request("GET", "/api/v1/tasks/99", "", "", ""))
     assert_msg(r_colon.body == "colon:99:v1", "colon param + group state")
     assert_msg(r_colon.header("x-group") == Some("v1"), "group header")
 
     // {id} syntax
-    let r_brace = app.handle_ctx(Ctx.test_request("PATCH", "/api/v1/tasks/123", "", "", ""))
+    let r_brace = app.handle_ctx(web.Ctx.test_request("PATCH", "/api/v1/tasks/123", "", "", ""))
     assert_msg(r_brace.body == "brace:123", "brace param")
 
     // *wild syntax
-    let r_wild = app.handle_ctx(Ctx.test_request("GET", "/api/v1/files/a/b/c.txt", "", "", ""))
+    let r_wild = app.handle_ctx(web.Ctx.test_request("GET", "/api/v1/files/a/b/c.txt", "", "", ""))
     assert_msg(r_wild.body == "wild:a/b/c.txt", "wildcard param")
 
     // Nested sub-group middleware
-    let r_deny = app.handle_ctx(Ctx.test_request("GET", "/api/v1/admin/users/7/roles/ops", "", "", ""))
+    let r_deny = app.handle_ctx(web.Ctx.test_request("GET", "/api/v1/admin/users/7/roles/ops", "", "", ""))
     assert_eq(builtin.to[i64](r_deny.status), 403)
-    let r_allow = app.handle_ctx(Ctx.test_request("GET", "/api/v1/admin/users/7/roles/ops", "", "X-Role: admin", ""))
+    let r_allow = app.handle_ctx(web.Ctx.test_request("GET", "/api/v1/admin/users/7/roles/ops", "", "X-Role: admin", ""))
     assert_eq(builtin.to[i64](r_allow.status), 200)
     assert_msg(r_allow.body == "7/ops", "mixed {uid} and :rid")
     assert_msg(r_allow.header("x-group") == Some("v1"), "inherited parent group middleware")
 
     // Automatic 404
-    let r_404 = app.handle_ctx(Ctx.test_request("GET", "/nope", "", "", ""))
+    let r_404 = app.handle_ctx(web.Ctx.test_request("GET", "/nope", "", "", ""))
     assert_eq(builtin.to[i64](r_404.status), 404)
     assert_msg(contains(r_404.body, "\"code\":\"not_found\""), "404 json")
 
     // Automatic 405 + Allow
-    let r_405 = app.handle_ctx(Ctx.test_request("DELETE", "/api/v1/tasks/99", "", "", ""))
+    let r_405 = app.handle_ctx(web.Ctx.test_request("DELETE", "/api/v1/tasks/99", "", "", ""))
     assert_eq(builtin.to[i64](r_405.status), 405)
     assert_msg(r_405.header("allow") == Some("GET, PATCH"), "accurate Allow header")
 }
@@ -202,34 +203,34 @@ fn test_middleware_stack() {
     let logged = Mutex[i64].new(0)
     defer logged.destroy()
 
-    let limiter = ConcurrencyLimiter.new(1)
+    let limiter = web.ConcurrencyLimiter.new(1)
     defer limiter.destroy()
 
-    let app = Router.new()
+    let app = web.Router.new()
     defer app.destroy()
 
-    let _ = app.use_middleware(Recovery.new())
-    let _ = app.use_middleware(RequestId.new())
-    let _ = app.use_middleware(AccessLog.with_sink(|entry: AccessLogEntry| -> void {
+    let _ = app.use_middleware(web.Recovery.new())
+    let _ = app.use_middleware(web.RequestId.new())
+    let _ = app.use_middleware(web.AccessLog.with_sink(move |entry: AccessLogEntry| -> void {
         if entry.status > 0 && entry.latency_us >= 0 {
             logged.set(logged.get() + 1)
         }
     }))
-    let _ = app.use_middleware(Cors.permissive())
-    let _ = app.use_middleware(BodyLimit.new(16))
+    let _ = app.use_middleware(web.Cors.permissive())
+    let _ = app.use_middleware(web.BodyLimit.new(16))
     let _ = app.use_middleware(limiter.middleware())
-    let _ = app.use_middleware(Timeout.new(Duration.from_secs(5)))
+    let _ = app.use_middleware(web.Timeout.new(Duration.from_secs(5)))
 
     let _ = app.post("/echo", |ctx: Ctx| -> Response {
-        let body = ctx.body_text(16) catch err { return Response.error(err) }
-        return Response.ok_text(ctx.request_id + ":" + body)
+        let body = ctx.body_text(16) catch err { return web.Response.error(err) }
+        return web.Response.ok_text(ctx.request_id + ":" + body)
     })
     let _ = app.get("/broken-status", |_ctx: Ctx| -> Response {
         return Response { status: 999, content_type: "text/plain", headers: "", body: "bad" }
     })
 
     // 1. RequestId generation + CORS headers + AccessLog sink
-    let r1 = app.handle_ctx(Ctx.test_request("POST", "/echo", "", "", "hello"))
+    let r1 = app.handle_ctx(web.Ctx.test_request("POST", "/echo", "", "", "hello"))
     assert_eq(builtin.to[i64](r1.status), 200)
     let rid1 = r1.header("x-request-id") ?? ""
     assert_msg(byte_len(rid1) >= 8, "generated request id")
@@ -237,23 +238,23 @@ fn test_middleware_stack() {
     assert_msg(r1.header("access-control-allow-origin") == Some("*"), "cors origin header")
 
     // 2. RequestId propagation when caller sends X-Request-Id
-    let r2 = app.handle_ctx(Ctx.test_request("POST", "/echo", "", "X-Request-Id: trace-abc-99", "ok"))
+    let r2 = app.handle_ctx(web.Ctx.test_request("POST", "/echo", "", "X-Request-Id: trace-abc-99", "ok"))
     assert_msg(r2.header("x-request-id") == Some("trace-abc-99"), "preserved incoming request id")
     assert_msg(r2.body == "trace-abc-99:ok", "ctx received incoming request id")
 
     // 3. CORS OPTIONS preflight handled automatically with 204
-    let r_opt = app.handle_ctx(Ctx.test_request("OPTIONS", "/echo", "", "Origin: https://app.example", ""))
+    let r_opt = app.handle_ctx(web.Ctx.test_request("OPTIONS", "/echo", "", "Origin: https://app.example", ""))
     assert_eq(builtin.to[i64](r_opt.status), 204)
     assert_msg(r_opt.header("access-control-allow-origin") == Some("*"), "preflight origin")
     assert_msg(contains(r_opt.header("access-control-allow-methods") ?? "", "POST"), "preflight methods")
 
     // 4. BodyLimit returns 413 JSON error
-    let r_big = app.handle_ctx(Ctx.test_request("POST", "/echo", "", "", "0123456789abcdef_overflow"))
+    let r_big = app.handle_ctx(web.Ctx.test_request("POST", "/echo", "", "", "0123456789abcdef_overflow"))
     assert_eq(builtin.to[i64](r_big.status), 413)
     assert_msg(contains(r_big.body, "\"code\":\"payload_too_large\""), "413 json envelope")
 
     // 5. Recovery catches invalid status code
-    let r_rec = app.handle_ctx(Ctx.test_request("GET", "/broken-status", "", "", ""))
+    let r_rec = app.handle_ctx(web.Ctx.test_request("GET", "/broken-status", "", "", ""))
     assert_eq(builtin.to[i64](r_rec.status), 500)
     assert_msg(contains(r_rec.body, "\"code\":\"internal_error\""), "recovery 500 json")
 
@@ -262,11 +263,11 @@ fn test_middleware_stack() {
     assert_eq(limiter.inflight(), 0)
 
     // 7. Timeout middleware returns 504 on expired/zero budget
-    let timed_app = Router.new()
+    let timed_app = web.Router.new()
     defer timed_app.destroy()
-    let _ = timed_app.use_middleware(Timeout.new(Duration.zero()))
-    let _ = timed_app.get("/slow", |_ctx: Ctx| -> Response { return Response.ok_text("never") })
-    let r_to = timed_app.handle_ctx(Ctx.test_request("GET", "/slow", "", "", ""))
+    let _ = timed_app.use_middleware(web.Timeout.new(Duration.zero()))
+    let _ = timed_app.get("/slow", |_ctx: Ctx| -> Response { return web.Response.ok_text("never") })
+    let r_to = timed_app.handle_ctx(web.Ctx.test_request("GET", "/slow", "", "", ""))
     assert_eq(builtin.to[i64](r_to.status), 504)
     assert_msg(contains(r_to.body, "\"code\":\"gateway_timeout\""), "504 timeout json")
 }
@@ -311,64 +312,64 @@ pub struct PlainNoteReq {
 
 @test("ctx.json_valid[T]() handles valid payloads (201), malformed JSON (400), and @validate failures (422)")
 fn test_ctx_json_valid_extractor() {
-    let app = Router.new()
+    let app = web.Router.new()
     defer app.destroy()
 
     let _ = app.post_try("/users", |ctx: Ctx| -> Result[Response, WebError] {
         let input = ctx.json_valid[CreateUserReq]()?
-        return Ok(Response.created_json(input.to_json()))
+        return Ok(web.Response.created_json(input.to_json()))
     })
 
     let _ = app.post_try("/users-bounded", |ctx: Ctx| -> Result[Response, WebError] {
         let input = ctx.json_valid_max[CreateUserReq](64)?
-        return Ok(Response.created_json(input.to_json()))
+        return Ok(web.Response.created_json(input.to_json()))
     })
 
     let _ = app.post_try("/notes", |ctx: Ctx| -> Result[Response, WebError] {
         let note = ctx.json_valid_with[PlainNoteReq](|raw: String| PlainNoteReq.from_json_typed(raw))?
-        return Ok(Response.created_json(note.to_json()))
+        return Ok(web.Response.created_json(note.to_json()))
     })
 
     // 1. Valid JSON + valid fields -> 201 Created
     let valid_body = "{\"username\":\"alice_dev\",\"email\":\"alice@example.com\",\"age\":29,\"role\":\"admin\",\"nickname\":\"ali\",\"address\":{\"city\":\"Boston\",\"zip\":\"02115\"},\"tags\":[{\"name\":\"kova\"},{\"name\":\"web2026\"}]}"
-    let r_ok = app.handle_ctx(Ctx.test_request("POST", "/users", "", "Content-Type: application/json", valid_body))
+    let r_ok = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "Content-Type: application/json", valid_body))
     assert_eq(builtin.to[i64](r_ok.status), 201)
     assert_msg(contains(r_ok.body, "\"username\":\"alice_dev\""), "valid response username")
     assert_msg(contains(r_ok.body, "\"email\":\"alice@example.com\""), "valid response email")
 
     // 2. Valid JSON with optional None -> 201 Created
     let valid_opt_none = "{\"username\":\"bob_dev\",\"email\":\"bob@example.org\",\"age\":40,\"role\":\"viewer\",\"address\":{\"city\":\"Austin\",\"zip\":\"73301\"},\"tags\":[{\"name\":\"core\"}]}"
-    let r_none = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", valid_opt_none))
+    let r_none = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "", valid_opt_none))
     assert_eq(builtin.to[i64](r_none.status), 201)
 
     // 3. Malformed JSON syntax -> 400 Bad Request
-    let r_bad_syntax = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", "{not valid json"))
+    let r_bad_syntax = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "", "{not valid json"))
     assert_eq(builtin.to[i64](r_bad_syntax.status), 400)
     assert_msg(contains(r_bad_syntax.body, "\"code\":\"bad_request\""), "400 code on syntax error")
 
     // 4. Empty body -> 400 Bad Request
-    let r_empty = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", ""))
+    let r_empty = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "", ""))
     assert_eq(builtin.to[i64](r_empty.status), 400)
     assert_msg(contains(r_empty.body, "\"code\":\"bad_request\""), "400 code on empty body")
 
     // 5. Missing required JSON field -> 400 Bad Request
-    let r_missing = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", "{\"username\":\"alice\"}"))
+    let r_missing = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "", "{\"username\":\"alice\"}"))
     assert_eq(builtin.to[i64](r_missing.status), 400)
     assert_msg(contains(r_missing.body, "\"code\":\"bad_request\""), "400 code on missing field")
 
     // 6. Type mismatch in JSON -> 400 Bad Request
-    let r_type = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", "{\"username\":123,\"email\":\"a@b.co\",\"age\":25,\"role\":\"admin\",\"address\":{\"city\":\"NY\",\"zip\":\"10001\"},\"tags\":[{\"name\":\"ok\"}]}"))
+    let r_type = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "", "{\"username\":123,\"email\":\"a@b.co\",\"age\":25,\"role\":\"admin\",\"address\":{\"city\":\"NY\",\"zip\":\"10001\"},\"tags\":[{\"name\":\"ok\"}]}"))
     assert_eq(builtin.to[i64](r_type.status), 400)
     assert_msg(contains(r_type.body, "\"code\":\"bad_request\""), "400 code on type mismatch")
 
     // 7. Trailing garbage -> 400 Bad Request
-    let r_trail = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", valid_opt_none + " trailing"))
+    let r_trail = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "", valid_opt_none + " trailing"))
     assert_eq(builtin.to[i64](r_trail.status), 400)
     assert_msg(contains(r_trail.body, "\"code\":\"bad_request\""), "400 code on trailing garbage")
 
     // 8. Valid JSON + failing @validate rules -> 422 Unprocessable Entity with structured field errors
     let invalid_body = "{\"username\":\"ab\",\"email\":\"not-an-email\",\"age\":15,\"role\":\"root\",\"nickname\":\"x\",\"address\":{\"city\":\"\",\"zip\":\"ABC\"},\"tags\":[{\"name\":\"!\"}]}"
-    let r_422 = app.handle_ctx(Ctx.test_request("POST", "/users", "", "Content-Type: application/json", invalid_body))
+    let r_422 = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "Content-Type: application/json", invalid_body))
     assert_eq(builtin.to[i64](r_422.status), 422)
     assert_msg(r_422.header("content-type") == Some("application/json; charset=utf-8"), "422 json content-type")
     assert_msg(contains(r_422.body, "\"code\":\"validation_failed\""), "422 top-level code")
@@ -385,25 +386,25 @@ fn test_ctx_json_valid_extractor() {
 
     // 9. Upper bound range check (age > 120) + empty Vec min_len check
     let invalid_upper = "{\"username\":\"valid_user\",\"email\":\"ok@example.com\",\"age\":150,\"role\":\"member\",\"address\":{\"city\":\"LA\",\"zip\":\"90001\"},\"tags\":[]}"
-    let r_422_upper = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", invalid_upper))
+    let r_422_upper = app.handle_ctx(web.Ctx.test_request("POST", "/users", "", "", invalid_upper))
     assert_eq(builtin.to[i64](r_422_upper.status), 422)
     assert_msg(contains(r_422_upper.body, "\"field\":\"age\",\"code\":\"max\""), "age range max error")
     assert_msg(contains(r_422_upper.body, "\"field\":\"tags\",\"code\":\"min_len\""), "empty tags min_len error")
 
     // 10. Bounded json_valid_max returns 413 when body exceeds limit
-    let r_413 = app.handle_ctx(Ctx.test_request("POST", "/users-bounded", "", "", valid_body))
+    let r_413 = app.handle_ctx(web.Ctx.test_request("POST", "/users-bounded", "", "", valid_body))
     assert_eq(builtin.to[i64](r_413.status), 413)
     assert_msg(contains(r_413.body, "\"code\":\"payload_too_large\""), "413 payload_too_large")
 
     // 11. json_valid_with works for structs without JsonBody
-    let r_note_ok = app.handle_ctx(Ctx.test_request("POST", "/notes", "", "", "{\"title\":\"hello\"}"))
+    let r_note_ok = app.handle_ctx(web.Ctx.test_request("POST", "/notes", "", "", "{\"title\":\"hello\"}"))
     assert_eq(builtin.to[i64](r_note_ok.status), 201)
-    let r_note_422 = app.handle_ctx(Ctx.test_request("POST", "/notes", "", "", "{\"title\":\"x\"}"))
+    let r_note_422 = app.handle_ctx(web.Ctx.test_request("POST", "/notes", "", "", "{\"title\":\"x\"}"))
     assert_eq(builtin.to[i64](r_note_422.status), 422)
     assert_msg(contains(r_note_422.body, "\"field\":\"title\",\"code\":\"min_len\""), "json_valid_with 422")
 
     // 12. Direct ctx.json[T]() skips validation
-    let raw_ctx = Ctx.test_request("POST", "/raw", "", "", invalid_body)
+    let raw_ctx = web.Ctx.test_request("POST", "/raw", "", "", invalid_body)
     let parsed_unvalidated = raw_ctx.json[CreateUserReq]()
     assert_msg(match parsed_unvalidated {
         Ok(move u) => u.username == "ab" && u.age == 15,
@@ -423,7 +424,7 @@ pub struct WebhookReq {
 
 @test("ctx.json_valid[T]() validates url, uuid, float range, and WebError.from_validation_errors")
 fn test_ctx_json_valid_url_uuid_float_and_manual_errors() {
-    let ok_ctx = Ctx.test_request(
+    let ok_ctx = web.Ctx.test_request(
         "POST",
         "/webhooks",
         "",
@@ -436,7 +437,7 @@ fn test_ctx_json_valid_url_uuid_float_and_manual_errors() {
         Err(_) => false,
     }, "valid webhook passes")
 
-    let bad_ctx = Ctx.test_request(
+    let bad_ctx = web.Ctx.test_request(
         "POST",
         "/webhooks",
         "",
@@ -444,8 +445,8 @@ fn test_ctx_json_valid_url_uuid_float_and_manual_errors() {
         "{\"endpoint\":\"not-a-url\",\"request_id\":\"not-a-uuid\",\"weight\":150.5}"
     )
     let bad_resp = match bad_ctx.json_valid[WebhookReq]() {
-        Ok(_) => Response.ok_text("unexpected"),
-        Err(err) => Response.error(err),
+        Ok(_) => web.Response.ok_text("unexpected"),
+        Err(err) => web.Response.error(err),
     }
     assert_eq(builtin.to[i64](bad_resp.status), 422)
     assert_msg(contains(bad_resp.body, "\"field\":\"endpoint\",\"code\":\"url\""), "url rule 422")
@@ -455,7 +456,7 @@ fn test_ctx_json_valid_url_uuid_float_and_manual_errors() {
     // Manual WebError.from_validation_errors helper
     let mut manual = ValidationErrors.new()
     manual.add("password", "custom", "must include a digit")
-    let manual_resp = Response.error(WebError.from_validation_errors(move manual))
+    let manual_resp = web.Response.error(web.WebError.from_validation_errors(move manual))
     assert_eq(builtin.to[i64](manual_resp.status), 422)
     assert_msg(contains(manual_resp.body, "\"code\":\"validation_failed\""), "manual 422 code")
     assert_msg(contains(manual_resp.body, "\"field\":\"password\",\"code\":\"custom\",\"message\":\"must include a digit\""), "manual field error")
@@ -475,18 +476,18 @@ impl JsonBody for WebhookReq {
 
 @test("TLS client authentication is explicit and h2 requires a protocol handler")
 fn test_tls_config() {
-    let mut base = TlsConfig.new("cert.pem", "key.pem")
+    let mut base = web.TlsConfig.new("cert.pem", "key.pem")
     assert_msg(base.client_ca == None && byte_len(base.alpn()) == 9, "http/1.1 default")
     let both = base.with_client_ca("ca.pem").with_h2(|_stream: TlsStream| -> void {})
     assert_msg(both.client_ca == Some("ca.pem") && byte_len(both.alpn()) == 12, "mTLS and h2")
-    let mut ctx = Ctx.test_request("GET", "/", "", "", "")
+    let mut ctx = web.Ctx.test_request("GET", "/", "", "", "")
     assert_msg(ctx.alpn() == None && ctx.with_alpn("http/1.1").alpn() == Some("http/1.1"), "ALPN")
 }
 
 @test("multipart preserves false delimiters and enforces all three bounds")
 fn test_multipart() {
     let raw = "--xyz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b\"\r\nContent-Type: text/plain\r\n\r\na\r\n--xyz!b\r\n--xyz\r\nContent-Disposition: form-data; name=second\r\n\r\n\r\n--xyz--\r\n"
-    let ctx = Ctx.test_request("POST", "/", "", "Content-Type: multipart/form-data; boundary=\"xyz\"", raw)
+    let ctx = web.Ctx.test_request("POST", "/", "", "Content-Type: multipart/form-data; boundary=\"xyz\"", raw)
     let mut parser = ctx.multipart(MultipartLimits {}) catch { assert_msg(false, "open")
         return }
     let part = parser.next_part() catch { assert_msg(false, "part")
@@ -506,54 +507,54 @@ fn test_multipart() {
     let mut small = ctx.multipart(MultipartLimits { max_part_bytes: 2 }) catch { assert_msg(false, "open")
         return }
     let _ = small.next_part()
-    assert_msg(match small.read_chunk() { Err(MultipartError.TooLarge) => true, _ => false }, "part bound")
+    assert_msg(match small.read_chunk() { Err(web.MultipartError.TooLarge) => true, _ => false }, "part bound")
     let mut none = ctx.multipart(MultipartLimits { max_parts: 0 }) catch { assert_msg(false, "open")
         return }
-    assert_msg(match none.next_part() { Err(MultipartError.TooManyParts) => true, _ => false }, "count bound")
+    assert_msg(match none.next_part() { Err(web.MultipartError.TooManyParts) => true, _ => false }, "count bound")
     assert_msg(match ctx.multipart(MultipartLimits { max_total_bytes: 10 }) {
-        Err(MultipartError.TooLarge) => true, _ => false,
+        Err(web.MultipartError.TooLarge) => true, _ => false,
     }, "total bound")
 }
 
 @test("static index, validators, single ranges, encoding quality and confinement")
 fn test_static_files() {
-    let app = Router.new()
+    let app = web.Router.new()
     defer app.destroy()
     let _ = app.static_files("/files", StaticConfig { root: "assets", max_age: 60, dynamic: true })
-    let full = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "", ""))
+    let full = app.handle_ctx(web.Ctx.test_request("GET", "/files/", "", "", ""))
     assert_msg(full.body == "abcdef012345", "index")
     let tag = full.header("etag") ?? ""
     assert_msg(tag != "" && full.header("cache-control") == Some("public, max-age=60"), "validator")
-    let cached = app.handle_ctx(Ctx.test_request("GET", "/files/index.html", "", "If-None-Match: " + tag, ""))
+    let cached = app.handle_ctx(web.Ctx.test_request("GET", "/files/index.html", "", "If-None-Match: " + tag, ""))
     assert_msg(cached.status == 304 && cached.body == "", "not modified")
-    let range = app.handle_ctx(Ctx.test_request("GET", "/files/index.html", "", "Range: bytes=2-4", ""))
+    let range = app.handle_ctx(web.Ctx.test_request("GET", "/files/index.html", "", "Range: bytes=2-4", ""))
     assert_msg(range.status == 206 && range.body == "cde" && range.header("content-range") == Some("bytes 2-4/12"), "range")
-    let bad = app.handle_ctx(Ctx.test_request("GET", "/files/index.html", "", "Range: bytes=12-14", ""))
+    let bad = app.handle_ctx(web.Ctx.test_request("GET", "/files/index.html", "", "Range: bytes=12-14", ""))
     assert_msg(bad.status == 416 && bad.header("content-range") == Some("bytes */12"), "range rejected")
-    let escape = app.handle_ctx(Ctx.test_request("GET", "/files/../mod.kova", "", "", ""))
+    let escape = app.handle_ctx(web.Ctx.test_request("GET", "/files/../mod.kova", "", "", ""))
     assert_msg(escape.status == 404, "escape rejected")
-    let encoded = app.handle_ctx(Ctx.test_request("GET", "/files/%2e%2e/mod.kova", "", "", ""))
+    let encoded = app.handle_ctx(web.Ctx.test_request("GET", "/files/%2e%2e/mod.kova", "", "", ""))
     assert_msg(encoded.status == 404, "encoded escape rejected")
-    let nul = app.handle_ctx(Ctx.test_request("GET", "/files/index.html%00", "", "", ""))
+    let nul = app.handle_ctx(web.Ctx.test_request("GET", "/files/index.html%00", "", "", ""))
     assert_msg(nul.status == 404, "NUL refused before filesystem lookup")
-    let preferred = app.handle_ctx(Ctx.test_request("GET", "/files/%69ndex.html", "", "Accept-Encoding: identity, gzip;q=0.5", ""))
+    let preferred = app.handle_ctx(web.Ctx.test_request("GET", "/files/%69ndex.html", "", "Accept-Encoding: identity, gzip;q=0.5", ""))
     assert_msg(preferred.body == full.body, "explicit identity preference")
-    let refused = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "Accept-Encoding: *;q=0", ""))
+    let refused = app.handle_ctx(web.Ctx.test_request("GET", "/files/", "", "Accept-Encoding: *;q=0", ""))
     assert_msg(refused.status == 406, "all representations refused")
-    let gz = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "Accept-Encoding: br;q=0, gzip, zstd;q=0.2", ""))
+    let gz = app.handle_ctx(web.Ctx.test_request("GET", "/files/", "", "Accept-Encoding: br;q=0, gzip, zstd;q=0.2", ""))
     assert_msg(gz.header("content-encoding") == Some("gzip") && gz.header("etag") != Some(tag), "gzip")
     let wire = gz.into_http_response()
     defer wire.body.drop()
     assert_msg(wire.body.at(0) == Some(31) && wire.body.at(1) == Some(139), "binary gzip bytes")
-    let br = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "Accept-Encoding: br", ""))
+    let br = app.handle_ctx(web.Ctx.test_request("GET", "/files/", "", "Accept-Encoding: br", ""))
     assert_msg(br.header("content-encoding") == Some("br"), "brotli")
-    let zstd = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "Accept-Encoding: zstd, br, gzip", ""))
+    let zstd = app.handle_ctx(web.Ctx.test_request("GET", "/files/", "", "Accept-Encoding: zstd, br, gzip", ""))
     assert_msg(zstd.header("content-encoding") == Some("zstd"), "zstd")
 }
 
 @test("WS and SSE select GET handlers through normal routing and validate upgrades")
 fn test_stream_routes() {
-    let app = Router.new()
+    let app = web.Router.new()
     defer app.destroy()
     let _ = app.ws("/chat", |_ctx: Ctx, mut socket: WsConn| -> void {
         socket.send_text("hello") catch {}
@@ -561,13 +562,13 @@ fn test_stream_routes() {
     let _ = app.sse("/events", |_ctx: Ctx, mut stream: SseStream| -> void {
         stream.push(SseEvent.named("update", "hello")) catch {}
     })
-    let bad = app.handle_ctx(Ctx.test_request("GET", "/chat", "", "", ""))
+    let bad = app.handle_ctx(web.Ctx.test_request("GET", "/chat", "", "", ""))
     assert_msg(bad.status == 400, "ordinary GET refused")
     let headers = "Upgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
-    let ws = app.handle_ctx(Ctx.test_request("GET", "/chat", "", headers, ""))
+    let ws = app.handle_ctx(web.Ctx.test_request("GET", "/chat", "", headers, ""))
     assert_msg(ws.status == 101 && ws.header("sec-websocket-accept") == Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "RFC handshake")
-    let sse = app.handle_ctx(Ctx.test_request("GET", "/events", "", "", ""))
+    let sse = app.handle_ctx(web.Ctx.test_request("GET", "/events", "", "", ""))
     assert_msg(sse.status == 200 && sse.content_type == "text/event-stream", "event stream")
-    let post = app.handle_ctx(Ctx.test_request("POST", "/events", "", "", ""))
+    let post = app.handle_ctx(web.Ctx.test_request("POST", "/events", "", "", ""))
     assert_msg(post.status == 405, "method")
 }

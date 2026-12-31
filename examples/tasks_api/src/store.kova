@@ -8,6 +8,7 @@ import std.json.{JsonBuilder}
 import std.sync.{Semaphore}
 import std.text.{byte_len, trim}
 import std.time.{unix_now_secs}
+import web
 import web.{WebError}
 
 extern "C" fn calloc(count: i64, size: i64) -> i64
@@ -17,6 +18,7 @@ pub const DEFAULT_PRIORITY: i64 = 3
 pub const DEFAULT_LIMIT: i64 = 50
 pub const MAX_LIMIT: i64 = 200
 
+@derive(Clone)
 pub struct Task {
     pub id: i64,
     pub title: String,
@@ -57,7 +59,7 @@ pub fn is_valid_status(status: String) -> bool {
 
 fn validate_priority(priority: i64) -> Result[i64, WebError] {
     if priority < 1 || priority > 5 {
-        return Err(WebError.UnprocessableEntity("priority must be between 1 and 5"))
+        return Err(web.WebError.UnprocessableEntity("priority must be between 1 and 5"))
     }
     return Ok(priority)
 }
@@ -66,7 +68,7 @@ fn validate_title(raw: String) -> Result[String, WebError] {
     let cleaned = trim(raw)
     let n = byte_len(cleaned)
     if n == 0 || n > 200 {
-        return Err(WebError.UnprocessableEntity("title must be 1..200 non-whitespace bytes"))
+        return Err(web.WebError.UnprocessableEntity("title must be 1..200 non-whitespace bytes"))
     }
     return Ok(cleaned)
 }
@@ -144,7 +146,7 @@ impl TaskStore {
     pub fn create(self, raw_title: String, description: String, status: String, priority: i64) -> Result[Task, WebError] {
         let title = validate_title(raw_title)?
         if !is_valid_status(status) {
-            return Err(WebError.UnprocessableEntity("status must be todo, doing, or done"))
+            return Err(web.WebError.UnprocessableEntity("status must be todo, doing, or done"))
         }
         let prio = validate_priority(priority)?
         let now = unix_now_secs()
@@ -185,27 +187,27 @@ impl TaskStore {
         let n = unsafe { (*p).tasks.len() }
         let mut i = 0
         while i < n {
-            let item = unsafe { (*p).tasks[i] }
+            let item = unsafe { (*p).tasks.as_slice()[i].clone() }
             if item.id == id {
                 return Ok(item)
             }
             i += 1
         }
-        return Err(WebError.NotFound("task not found"))
+        return Err(web.WebError.NotFound("task not found"))
     }
 
     @io
     pub fn list_json(self, status_filter: Option[String], limit: i64, offset: i64) -> Result[String, WebError] {
         if let Some(st) = status_filter {
             if !is_valid_status(st) {
-                return Err(WebError.BadRequest("invalid status filter; expected todo, doing, or done"))
+                return Err(web.WebError.BadRequest("invalid status filter; expected todo, doing, or done"))
             }
         }
         if limit < 1 || limit > MAX_LIMIT {
-            return Err(WebError.BadRequest("limit must be between 1 and 200"))
+            return Err(web.WebError.BadRequest("limit must be between 1 and 200"))
         }
         if offset < 0 {
-            return Err(WebError.BadRequest("offset must be >= 0"))
+            return Err(web.WebError.BadRequest("offset must be >= 0"))
         }
 
         self.gate.acquire()
@@ -221,7 +223,7 @@ impl TaskStore {
         let mut emitted: i64 = 0
         let mut i = 0
         while i < n {
-            let item = unsafe { (*p).tasks[i] }
+            let item = unsafe { (*p).tasks.as_slice()[i].clone() }
             let matches = match status_filter {
                 Some(st) => item.status == st,
                 None => true,
@@ -252,7 +254,7 @@ impl TaskStore {
         }
         if let Some(st) = status_opt {
             if !is_valid_status(st) {
-                return Err(WebError.UnprocessableEntity("status must be todo, doing, or done"))
+                return Err(web.WebError.UnprocessableEntity("status must be todo, doing, or done"))
             }
         }
         if let Some(prio) = prio_opt {
@@ -266,10 +268,10 @@ impl TaskStore {
         let n = unsafe { (*p).tasks.len() }
         let mut i = 0
         while i < n {
-            let cur = unsafe { (*p).tasks[i] }
+            let cur = unsafe { (*p).tasks.as_slice()[i].clone() }
             if cur.id == id {
                 if expected_version > 0 && cur.version != expected_version {
-                    return Err(WebError.Conflict("task version conflict"))
+                    return Err(web.WebError.Conflict("task version conflict"))
                 }
                 let next_title = cleaned_title ?? cur.title
                 let next_desc = desc_opt ?? cur.description
@@ -287,7 +289,7 @@ impl TaskStore {
                     updated_at: now,
                 }
                 unsafe { (*p).tasks.replace(i, updated) } catch _ {
-                    return Err(WebError.Internal("failed to update task"))
+                    return Err(web.WebError.Internal("failed to update task"))
                 }
                 return Ok(Task {
                     id: cur.id,
@@ -302,7 +304,7 @@ impl TaskStore {
             }
             i += 1
         }
-        return Err(WebError.NotFound("task not found"))
+        return Err(web.WebError.NotFound("task not found"))
     }
 
     @io
@@ -319,7 +321,7 @@ impl TaskStore {
             }
             i += 1
         }
-        return Err(WebError.NotFound("task not found"))
+        return Err(web.WebError.NotFound("task not found"))
     }
 
     @io

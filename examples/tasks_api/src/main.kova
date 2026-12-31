@@ -24,6 +24,7 @@ import std.process.{env_get}
 import std.text.{parse_i64}
 import std.time.{Duration}
 import std.validate.{validate, Validate}
+import web
 import web.{
     AccessLog, BodyLimit, ConcurrencyLimit, Cors, CorsConfig, Ctx, JsonBody, Middleware, Next,
     Recovery, RequestId, Response, Router, Timeout, WebError, WebServer,
@@ -56,14 +57,14 @@ extern "C" fn fflush(stream: i64) -> i32
 
 fn map_json_err(err: JsonDecodeErr) -> WebError {
     return match err {
-        JsonDecodeErr.UnexpectedEof => WebError.BadRequest("malformed JSON: unexpected EOF"),
-        JsonDecodeErr.InvalidSyntax => WebError.BadRequest("malformed JSON syntax"),
-        JsonDecodeErr.InvalidEscape => WebError.BadRequest("malformed JSON string escape"),
-        JsonDecodeErr.InvalidNumber => WebError.BadRequest("malformed JSON number"),
-        JsonDecodeErr.TypeMismatch => WebError.BadRequest("JSON field type mismatch"),
-        JsonDecodeErr.MissingField => WebError.BadRequest("missing required JSON field"),
-        JsonDecodeErr.TrailingGarbage => WebError.BadRequest("malformed JSON trailing data"),
-        JsonDecodeErr.MaxDepthExceeded => WebError.BadRequest("malformed JSON nesting too deep"),
+        JsonDecodeErr.UnexpectedEof => web.WebError.BadRequest("malformed JSON: unexpected EOF"),
+        JsonDecodeErr.InvalidSyntax => web.WebError.BadRequest("malformed JSON syntax"),
+        JsonDecodeErr.InvalidEscape => web.WebError.BadRequest("malformed JSON string escape"),
+        JsonDecodeErr.InvalidNumber => web.WebError.BadRequest("malformed JSON number"),
+        JsonDecodeErr.TypeMismatch => web.WebError.BadRequest("JSON field type mismatch"),
+        JsonDecodeErr.MissingField => web.WebError.BadRequest("missing required JSON field"),
+        JsonDecodeErr.TrailingGarbage => web.WebError.BadRequest("malformed JSON trailing data"),
+        JsonDecodeErr.MaxDepthExceeded => web.WebError.BadRequest("malformed JSON nesting too deep"),
     }
 }
 
@@ -96,11 +97,11 @@ fn handle_create_task(app: TaskStore, ctx: Ctx, max_body: i64) -> Result[Respons
     }
     cursor.expect_eof() catch err { return Err(map_json_err(err)) }
     if !has_title {
-        return Err(WebError.UnprocessableEntity("missing required field: title"))
+        return Err(web.WebError.UnprocessableEntity("missing required field: title"))
     }
 
     let task = app.create(title, description, status, priority)?
-    return Ok(Response.created_json(encode_task(task)))
+    return Ok(web.Response.created_json(encode_task(task)))
 }
 
 fn handle_list_tasks(app: TaskStore, ctx: Ctx) -> Result[Response, WebError] {
@@ -108,13 +109,13 @@ fn handle_list_tasks(app: TaskStore, ctx: Ctx) -> Result[Response, WebError] {
     let limit = (ctx.query_i64("limit")?) ?? DEFAULT_LIMIT
     let offset = (ctx.query_i64("offset")?) ?? 0
     let body = app.list_json(status_filter, limit, offset)?
-    return Ok(Response.ok_json(body))
+    return Ok(web.Response.ok_json(body))
 }
 
 fn handle_get_task(app: TaskStore, ctx: Ctx) -> Result[Response, WebError] {
     let id = ctx.param_i64("id")?
     let task = app.get(id)?
-    return Ok(Response.ok_json(encode_task(task)))
+    return Ok(web.Response.ok_json(encode_task(task)))
 }
 
 fn handle_patch_task(app: TaskStore, ctx: Ctx, max_body: i64) -> Result[Response, WebError] {
@@ -153,13 +154,13 @@ fn handle_patch_task(app: TaskStore, ctx: Ctx, max_body: i64) -> Result[Response
     cursor.expect_eof() catch err { return Err(map_json_err(err)) }
 
     let task = app.update(id, version, title, description, status, priority)?
-    return Ok(Response.ok_json(encode_task(task)))
+    return Ok(web.Response.ok_json(encode_task(task)))
 }
 
 fn handle_delete_task(app: TaskStore, ctx: Ctx) -> Result[Response, WebError] {
     let id = ctx.param_i64("id")?
     app.delete(id)?
-    return Ok(Response.no_content())
+    return Ok(web.Response.no_content())
 }
 
 fn parse_port(raw: String) -> Option[u16] {
@@ -195,16 +196,16 @@ fn main() -> i64 {
     defer store.destroy()
 
     let app = store
-    let router = Router.new()
+    let router = web.Router.new()
 
     // Global middleware pipeline
-    let _ = router.use_middleware(Recovery.new())
-    let _ = router.use_middleware(RequestId.new())
-    let _ = router.use_middleware(AccessLog.new())
-    let _ = router.use_middleware(Cors.new(CorsConfig.permissive()))
-    let _ = router.use_middleware(BodyLimit.new(max_body))
-    let _ = router.use_middleware(ConcurrencyLimit.new(256))
-    let _ = router.use_middleware(Timeout.new(Duration.from_secs(10)))
+    let _ = router.use_middleware(web.Recovery.new())
+    let _ = router.use_middleware(web.RequestId.new())
+    let _ = router.use_middleware(web.AccessLog.new())
+    let _ = router.use_middleware(web.Cors.new(web.CorsConfig.permissive()))
+    let _ = router.use_middleware(web.BodyLimit.new(max_body))
+    let _ = router.use_middleware(web.ConcurrencyLimit.new(256))
+    let _ = router.use_middleware(web.Timeout.new(Duration.from_secs(10)))
 
     // Public health endpoint (no auth required)
     let _ = router.get("/healthz", |ctx: Ctx| -> Response {
@@ -214,17 +215,17 @@ fn main() -> i64 {
         b.field_str("status", "ok")
         b.field_str("request_id", ctx.request_id)
         b.end_object()
-        return Response.ok_json(b.finish())
+        return web.Response.ok_json(b.finish())
     })
 
     // Authenticated `/api/v1` route group showcasing both `:id` and `{id}` syntax
     let mut v1 = router.group("/api/v1")
     v1 = v1.use_middleware(|ctx: Ctx, next: Next| -> Response {
         let Some(auth) = ctx.header("authorization") else {
-            return Response.error(WebError.Unauthorized("missing Authorization header"))
+            return web.Response.error(web.WebError.Unauthorized("missing Authorization header"))
         }
         if auth != "Bearer " + api_token {
-            return Response.error(WebError.Unauthorized("invalid bearer token"))
+            return web.Response.error(web.WebError.Unauthorized("invalid bearer token"))
         }
         return next.run(ctx.with_state("auth_subject", "api-client"))
     })
@@ -248,17 +249,17 @@ fn main() -> i64 {
     })
     let _ = v1.get("/stats", |ctx: Ctx| -> Response {
         let subject = ctx.state("auth_subject") ?? "unknown"
-        return Response.ok_json(encode_stats(app.stats())).with_header("X-Auth-Subject", subject)
+        return web.Response.ok_json(encode_stats(app.stats())).with_header("X-Auth-Subject", subject)
     })
     let _ = v1.post_try("/users", |ctx: Ctx| -> Result[Response, WebError] {
         let input = ctx.json_valid[CreateUser]()?
-        return Ok(Response.created_json(input.to_json()))
+        return Ok(web.Response.created_json(input.to_json()))
     })
 
     let app_router = router
     defer app_router.destroy()
 
-    let server = WebServer.new(app_router)
+    let server = web.WebServer.new(app_router)
         .bind(host, port)
         .with_max_body(max_body)
         .with_wire_max_body(max_body + 65536)

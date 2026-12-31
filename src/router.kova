@@ -23,6 +23,7 @@ extern "C" fn memcmp(a: i64, b: i64, n: i64) -> i32
 @no_suspend
 extern "C" fn memchr(s: i64, c: i32, n: i64) -> i64
 
+@derive(Clone)
 struct RouteEntry {
     method: HttpMethod,
     pattern: String,
@@ -38,6 +39,7 @@ struct RouteEntry {
     kp3: i64,
 }
 
+@derive(Clone)
 struct StaticEdge {
     seg: String,
     first_byte: i64,
@@ -107,6 +109,7 @@ fn node_set_route_if_absent(mut node: TrieNode, m_idx: i64, route_idx: i64) -> T
     return node
 }
 
+@derive(Clone)
 struct StaticSlot {
     hash: i64,
     occupied: bool,
@@ -276,6 +279,10 @@ fn format_allow_header(mask: i64) -> String {
     return allow
 }
 
+fn reject_oversized_handler(_ctx: Ctx) -> Response {
+    return Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
+}
+
 fn join_route_path(prefix: String, sub: String) -> String {
     let p_len = byte_len(prefix)
     let s_len = byte_len(sub)
@@ -379,7 +386,7 @@ fn trie_match_rec(nodes: []TrieNode, edges: []StaticEdge, node_idx: i64, m_idx: 
     if ei >= 0 {
         let first_b = if seg_len > 0 { load_u8(path_base, pos) } else { 0 }
         while ei >= 0 {
-            let edge = edges[ei]
+            let edge = edges[ei].clone()
             if edge.seg_len == seg_len && edge.first_byte == first_b &&
                 (seg_len <= 1 || unsafe { memcmp(byte_address(edge.seg), path_base + pos, seg_len) == 0 }) {
                 let found = trie_match_rec(nodes, edges, edge.child, m_idx, path_base, next_pos, path_len, next_at_end, cap)
@@ -428,9 +435,19 @@ fn trie_match_rec(nodes: []TrieNode, edges: []StaticEdge, node_idx: i64, m_idx: 
 /// Copies of `Router` are lightweight handles to the same route table, enabling lock-free
 /// sharing across concurrent connection coroutines once serving starts.
 /// Call `router.destroy()` once all serving tasks have completed.
+@derive(Clone)
 pub struct Router {
     base: i64,
     addr: i64,
+}
+
+// Middleware values may hold caller-owned slices (Jwks.keys: []Jwk) whose
+// lifetime is independent of RouterCore's Vec backing buffer.
+@no_suspend
+fn mw_vec_clone_at(base_addr: usize, index: i64) -> Middleware {
+    let elem_addr = base_addr + builtin.lossy_to[usize](index * builtin.size_of[Middleware]())
+    let elem_ptr = unsafe { ptr.from_addr[*const Middleware](elem_addr) }
+    return unsafe { (*elem_ptr).clone() }
 }
 
 impl Router {
@@ -481,7 +498,7 @@ impl Router {
         let lock = unsafe { (*p).registration }
         let guard = lock.lock()
         defer guard.drop()
-        unsafe { (*p).global_mws.push(mw) }
+        unsafe { (*p).global_mws.push(mw.clone()) }
         return self
     }
 
@@ -568,7 +585,7 @@ impl Router {
         defer guard.drop()
         let index = self.route_count() - 1
         assert_msg(index >= 0, "describe requires a registered route")
-        unsafe { let _ = (*p).route_metas.set(index, info) }
+        unsafe { let _ = (*p).route_metas.set(index, info.clone()) }
         return self
     }
 
@@ -589,13 +606,15 @@ impl Router {
     @no_suspend
     fn global_mw_at(self, index: i64) -> Middleware {
         let p = router_core_ptr(self.addr)
-        return unsafe { (*p).global_mws[index] }
+        let base = unsafe { builtin.addr((*p).global_mws.as_slice().as_ptr()) }
+        return mw_vec_clone_at(base, index)
     }
 
     @no_suspend
     fn group_mw_at(self, index: i64) -> Middleware {
         let p = router_core_ptr(self.addr)
-        return unsafe { (*p).group_mws[index] }
+        let base = unsafe { builtin.addr((*p).group_mws.as_slice().as_ptr()) }
+        return mw_vec_clone_at(base, index)
     }
 
     @no_suspend
@@ -607,12 +626,12 @@ impl Router {
     @no_suspend
     fn route_at(self, index: i64) -> RouteEntry {
         let p = router_core_ptr(self.addr)
-        return unsafe { (*p).routes[index] }
+        return unsafe { (*p).routes.as_slice()[index].clone() }
     }
 
     fn route_meta_at(self, index: i64) -> RouteMeta {
         let p = router_core_ptr(self.addr)
-        return unsafe { (*p).route_metas[index] }
+        return unsafe { (*p).route_metas.as_slice()[index].clone() }
     }
 
     /// Dispatches an owned `HttpRequest` through global middlewares, route matching,
@@ -629,7 +648,7 @@ impl Router {
     pub fn handle_ctx(self, ctx: Ctx) -> Response {
         let global_len = self.global_mw_len()
         if global_len == 0 {
-            return self.dispatch_matched(ctx, None, None)
+            return self.dispatch_matched(ctx, None, false)
         }
         let entry = Next {
             leases: None,
@@ -646,7 +665,7 @@ impl Router {
     fn dispatch(self, ctx: Ctx, leases: StreamLeases) -> Response {
         let global_len = self.global_mw_len()
         if global_len == 0 {
-            return self.dispatch_matched(ctx, leases, None)
+            return self.dispatch_matched(ctx, leases, false)
         }
         let entry = Next {
             leases: leases,
@@ -661,17 +680,9 @@ impl Router {
     }
 
     fn reject_oversized(self, ctx: Ctx, leases: StreamLeases) -> Response {
-        let reject: Handler = |_ctx: Ctx| -> Response {
-            return Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
-        }
-        let rejection = Some(Endpoint.Plain(reject))
         let global_len = self.global_mw_len()
         if global_len == 0 {
-            return self.dispatch_matched(ctx, leases, rejection)
-        }
-        let router_copy = self
-        let terminal: Handler = |req_ctx: Ctx| -> Response {
-            return router_copy.dispatch_matched(req_ctx, leases, rejection)
+            return self.dispatch_matched(ctx, leases, true)
         }
         let entry = Next {
             leases: leases,
@@ -680,12 +691,13 @@ impl Router {
             fetch: noop_mw_fetch,
             count: global_len,
             index: 0,
-            terminal: Endpoint.Plain(terminal),
+            terminal: Endpoint.Dispatch(self),
+            reject: true,
         }
         return entry.run(ctx)
     }
 
-    fn dispatch_matched(self, ctx: Ctx, leases: StreamLeases, rejection: Option[Endpoint]) -> Response {
+    fn dispatch_matched(self, ctx: Ctx, leases: StreamLeases, reject: bool) -> Response {
         let p = router_core_ptr(self.addr)
         let path = ctx.path()
         let path_len = byte_len(path)
@@ -706,7 +718,7 @@ impl Router {
             let slots = unsafe { (*p).static_slots.as_slice() }
             let mut idx = h & smask
             while true {
-                let slot = slots[idx]
+                let slot = slots[idx].clone()
                 if !slot.occupied { break }
                 if slot.hash == h && slot.path == path {
                     let s_route = slot_route_for_idx(slot, m_idx)
@@ -757,7 +769,7 @@ impl Router {
         }
 
         if matched_index < 0 {
-            if let Some(reject) = rejection { return reject.run(ctx) }
+            if reject { return reject_oversized_handler(ctx) }
             if cap.allowed_mask != 0 {
                 let allow = format_allow_header(cap.allowed_mask)
                 return Response.error(WebError.MethodNotAllowed(
@@ -784,7 +796,7 @@ impl Router {
             RouteParams.from_match(entry.pattern, path)
         }
         let routed_ctx = ctx.with_params(params)
-        let terminal = rejection ?? entry.handler
+        let terminal = if reject { Endpoint.Plain(reject_oversized_handler) } else { entry.handler }
         if entry.mw_len == 0 {
             return match terminal {
                 Endpoint.Plain(handler) => handler(routed_ctx),
@@ -793,7 +805,7 @@ impl Router {
                 Endpoint.WebSocket(handler) => upgrade(routed_ctx, handler),
                 Endpoint.Events(handler) => events(routed_ctx, handler),
                 Endpoint.Files(files) => files.serve(routed_ctx, routed_ctx.param("asset") ?? ""),
-                Endpoint.Dispatch(r) => r.dispatch_matched(routed_ctx, leases, None),
+                Endpoint.Dispatch(r) => r.dispatch_matched(routed_ctx, leases, false),
             }
         }
         let group_next = Next {
@@ -814,13 +826,15 @@ impl Router {
         let guard = lock.lock()
         defer guard.drop()
         let new_start = unsafe { (*p).group_mws.len() }
+        unsafe { (*p).group_mws.reserve(prev_len + 1) }
         let mut i = 0
         while i < prev_len {
-            let existing = unsafe { (*p).group_mws[prev_start + i] }
+            let base = unsafe { builtin.addr((*p).group_mws.as_slice().as_ptr()) }
+            let existing = mw_vec_clone_at(base, prev_start + i)
             unsafe { (*p).group_mws.push(existing) }
             i += 1
         }
-        unsafe { (*p).group_mws.push(mw) }
+        unsafe { (*p).group_mws.push(mw.clone()) }
         return new_start
     }
 
@@ -948,7 +962,7 @@ impl Router {
                     let mut found_child: i64 = -1
                     let mut ei = node.first_edge
                     while ei >= 0 {
-                        let edge = unsafe { (*p).edges[ei] }
+                        let edge = unsafe { (*p).edges.as_slice()[ei].clone() }
                         if edge.seg_len == seg_len && edge.first_byte == first &&
                             range_eq(edge.seg, 0, seg_len, pattern, pos, p_end) {
                             found_child = edge.child
@@ -1003,7 +1017,7 @@ impl Router {
             }
             let mut oi = 0
             while oi < cap {
-                let old_s = unsafe { (*p).static_slots[oi] }
+                let old_s = unsafe { (*p).static_slots.as_slice()[oi].clone() }
                 if old_s.occupied {
                     let mut idx = old_s.hash & new_mask
                     while fresh[idx].occupied {
@@ -1024,7 +1038,7 @@ impl Router {
         let smask = unsafe { (*p).static_mask }
         let mut idx = h & smask
         while true {
-            let mut slot = unsafe { (*p).static_slots[idx] }
+            let mut slot = unsafe { (*p).static_slots.as_slice()[idx].clone() }
             if !slot.occupied {
                 slot.occupied = true
                 slot.hash = h

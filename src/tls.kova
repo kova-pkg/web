@@ -17,7 +17,7 @@ extern "C" fn keel_http_peer_fd(peer: i64) -> i64
 extern "C" fn keel_http_peer_close(peer: i64) -> void
 extern "C" fn keel_http_wire_open_peer(peer: i64, tls: i64) -> i64
 
-pub type H2Handler = fn(TlsStream) -> void
+pub type H2Handler = send sync fn(TlsStream) -> void
 
 pub struct TlsConfig {
     pub identity: TlsServerConfig,
@@ -48,7 +48,6 @@ impl TlsConfig {
 
     pub fn prepare(self) -> Result[SharedTlsServerConfig, HttpErr] {
         let protocols = Bytes.from_str(self.alpn()) catch { return Err(HttpErr.OutOfMemory) }
-        defer protocols.drop()
         if let Some(ca) = self.client_ca {
             if ca == "" { return Err(HttpErr.Tls(TlsErr.BadConfig)) }
             // std.tls 0.5 passes an empty CA to this same runtime entry point.
@@ -64,12 +63,16 @@ impl TlsConfig {
     }
 }
 
-// Matches std.http.wire.HttpSocket.open_peer in 0.5, whose TLS overload is private.
+// Matches std.http.wire.HttpSocket.open_peer in 0.5.2, whose TLS overload is private.
 struct ManagedSocket {
     handle: i64,
     limits: HttpLimits,
     managed: bool,
-    plain_fd: i64,
+    plain_fd: i64 = -1,
+    base_header_ns: u64 = 0,
+    base_idle_ns: u64 = 0,
+    op_deadline_ns: i64 = 0,
+    check_cancel: bool = false,
 }
 struct ManagedConnection {
     socket: ManagedSocket,
@@ -89,7 +92,9 @@ fn next_tls_peer(shutdown: ServerShutdown, fd: i64) -> Result[i64, HttpErr] {
 fn accept_secure(peer: i64, config: SharedTlsServerConfig, h2: Option[H2Handler],
     limits: HttpLimits, app: Router, timeouts: HttpTimeouts,
     max_body: i64, keep_alive: bool) -> void {
-    let stream = TcpStream.__from_fd_value(unsafe { keel_http_peer_fd(peer) })
+    let fd: i64 = unsafe { keel_http_peer_fd(peer) }
+    assert_msg(builtin.size_of[TcpStream]() == 8, "incompatible Kova TcpStream ABI")
+    let stream = unsafe { *builtin.ptr_cast[*mut TcpStream](&fd) }
     let remote = stream.peer_addr() catch {
         unsafe { keel_http_peer_close(peer) }
         return

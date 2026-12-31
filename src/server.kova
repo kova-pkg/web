@@ -8,7 +8,7 @@ import std.collections.{Vec}
 import std.sync.{PermitLease}
 import std.bytes.bytesize.{ByteSize}
 import std.http.types.{HttpErr, HttpLimits, HttpRequest, HttpTimeouts}
-import std.http.wire.{HttpKeepAliveConn}
+import std.http.wire.{HttpBodyReader, HttpKeepAliveConn}
 import std.http.server.{header_value, HttpServer, ServerShutdown}
 import std.net.{TcpListener}
 import std.signal.{ShutdownSignal}
@@ -75,8 +75,9 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
         let stream_slot = Some(unsafe { builtin.ptr_cast[*mut Option[Ctx]](&stream_ctx) })
         let mut reuse = keep_alive && !upload
         let resp = if upload {
+            let body_ptr = unsafe { builtin.ptr_cast[*mut HttpBodyReader](&request.body) }
             let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
-                .with_alpn(alpn).with_upload(request.body, max_body_bytes).with_stream_slot(stream_slot)
+                .with_alpn(alpn).with_upload(body_ptr, max_body_bytes).with_stream_slot(stream_slot)
             if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
             if ctx.body_len() > max_body_bytes {
                 app.reject_oversized(ctx, held)
@@ -217,8 +218,8 @@ impl WebServer {
         if self.wire_max_body_bytes > 0 {
             return self.wire_max_body_bytes
         }
-        let extra = self.max_body_bytes + DEFAULT_WIRE_OVERHEAD_BYTES
-        return if extra > self.max_body_bytes { extra } else { self.max_body_bytes }
+        let extra = self.max_body_bytes.saturating_add(DEFAULT_WIRE_OVERHEAD_BYTES)
+        return extra
     }
 
     /// Binds the TCP listener, spawns a coroutine per accepted connection, and serves
@@ -270,6 +271,40 @@ impl WebServer {
         return result
     }
 
+    fn admit_tls(self, identity: TlsConfig, shutdown: ServerShutdown, peers: TaskScope, limits: HttpLimits) -> Result[void, HttpErr] {
+        let app = self.router
+        let timeouts = self.timeouts
+        let max_body = self.max_body_bytes
+        let keep_alive = self.keep_alive
+        let config = identity.prepare()?
+        let h2 = identity.h2
+        let mut listener = TcpListener.bind(self.host, self.port) catch err {
+            config.destroy()
+            return Err(HttpErr.Network(err))
+        }
+        if let Some(hook) = self.ready_hook { hook(self.host, listener.port) }
+        let mut res: Result[void, HttpErr] = Ok(void)
+        while true {
+            let peer = next_tls_peer(shutdown, listener.fd) catch err {
+                res = Err(err)
+                break
+            }
+            if peer == 0 { break }
+            // Each handshake owns a reference until the worker exits.
+            let shared = config.share()
+            peers.spawn(move || {
+                defer shared.destroy()
+                accept_secure(peer, shared, h2, limits, app, timeouts, max_body, keep_alive)
+            }) catch {
+                shared.destroy()
+                unsafe { keel_http_peer_close(peer) }
+            }
+        }
+        listener.close()
+        config.destroy()
+        return res
+    }
+
     fn admit(self, shutdown: ServerShutdown, peers: TaskScope) -> Result[void, HttpErr] {
         let limits = HttpLimits { body_bytes: self.effective_wire_limit() }
         let app = self.router
@@ -278,28 +313,7 @@ impl WebServer {
         let keep_alive = self.keep_alive
 
         if let Some(identity) = self.tls_config {
-            let config = identity.prepare()?
-            defer config.destroy()
-            let h2 = identity.h2
-            let mut listener = TcpListener.bind(self.host, self.port) catch err {
-                return Err(HttpErr.Network(err))
-            }
-            defer listener.close()
-            if let Some(hook) = self.ready_hook { hook(self.host, listener.port) }
-            while true {
-                let peer = next_tls_peer(shutdown, listener.fd)?
-                if peer == 0 { break }
-                // Each handshake owns a reference until the worker exits.
-                let shared = config.share()
-                peers.spawn(move || {
-                    defer shared.destroy()
-                    accept_secure(peer, shared, h2, limits, app, timeouts, max_body, keep_alive)
-                }) catch {
-                    shared.destroy()
-                    unsafe { keel_http_peer_close(peer) }
-                }
-            }
-            return Ok(void)
+            return self.admit_tls(identity, shutdown, peers, limits)
         }
 
         let mut listener = HttpServer.bind(self.host, self.port)?

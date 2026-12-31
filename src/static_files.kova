@@ -12,6 +12,7 @@ import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, parse_f64, parse_i64, split, split_once, starts_with, to_lower, trim}
 import context
 
+@derive(Clone)
 pub struct StaticConfig {
     pub root: String,
     pub index_file: String = "index.html",
@@ -21,6 +22,7 @@ pub struct StaticConfig {
     pub max_file_bytes: u64 = 16777216,
 }
 
+@derive(Clone)
 pub struct StaticFiles {
     config: StaticConfig,
 }

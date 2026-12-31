@@ -26,20 +26,21 @@ import router
 extern "C" fn fflush(stream: i64) -> i32
 
 /// Primary route handler signature. Supports capturing closures (`|ctx| ...`).
-pub type Handler = fn(Ctx) -> Response
+pub type Handler = send sync fn(Ctx) -> Response
 
 /// Fallible route handler signature that maps `Err(WebError)` to `Response.error(err)`.
-pub type TryHandler = fn(Ctx) -> Result[Response, WebError]
+pub type TryHandler = send sync fn(Ctx) -> Result[Response, WebError]
 
 /// Composable middleware signature receiving the request `Ctx` and `Next` continuation.
-pub type CustomMiddleware = fn(Ctx, Next) -> Response
+pub type CustomMiddleware = send sync fn(Ctx, Next) -> Response
 
 // Keep configuration by value. Kova 0.5 closure environments are stack scoped.
+@derive(Clone)
 pub enum Middleware {
     Custom(CustomMiddleware),
     Id(String),
-    Log(fn(AccessLogEntry) -> void),
-    Recover(fn(Ctx, WebError) -> Response),
+    Log(send sync fn(AccessLogEntry) -> void),
+    Recover(send sync fn(Ctx, WebError) -> Response),
     Limit(i64),
     CrossOrigin(CorsConfig),
     Concurrent(PermitPool),
@@ -56,6 +57,7 @@ pub fn middleware_fn(mw: CustomMiddleware) -> Middleware {
     return Middleware.Custom(mw)
 }
 
+@derive(Clone)
 pub enum Endpoint {
     Document(String),
     Plain(Handler),
@@ -80,7 +82,7 @@ impl Endpoint {
             Endpoint.Plain(handler) => handler(ctx),
             Endpoint.Fallible(handler) => handler(ctx) catch err { Response.error(err) },
             Endpoint.Dispatch(r) => {
-                r.dispatch_matched(ctx, leases, None)
+                r.dispatch_matched(ctx, leases, false)
             },
         }
     }
@@ -95,10 +97,11 @@ pub struct Next {
     leases: StreamLeases,
     router: Router,
     is_group: bool,
-    fetch: fn(i64) -> Middleware,
+    fetch: send sync fn(i64) -> Middleware,
     count: i64,
     index: i64,
     terminal: Endpoint,
+    reject: bool = false,
 }
 
 impl Next {
@@ -123,6 +126,7 @@ impl Next {
                 count: self.count,
                 index: self.index + 1,
                 terminal: self.terminal,
+                reject: self.reject,
             }
             return match mw {
                 Middleware.Custom(handler) => handler(ctx, remaining),
@@ -166,7 +170,7 @@ impl Next {
             }
         }
         return match self.terminal {
-            Endpoint.Dispatch(r) => r.dispatch_matched(ctx, self.leases, None),
+            Endpoint.Dispatch(r) => r.dispatch_matched(ctx, self.leases, self.reject),
             Endpoint.Plain(handler) => handler(ctx),
             Endpoint.Fallible(handler) => handler(ctx) catch err { Response.error(err) },
             Endpoint.Document(body) => Response.ok_json(body),
@@ -179,11 +183,11 @@ impl Next {
 
 /// Executes an indexed middleware chain around a terminal `Handler`.
 @io
-pub fn run_indexed_pipeline(count: i64, fetch: fn(i64) -> Middleware, terminal: Endpoint, ctx: Ctx) -> Response {
+pub fn run_indexed_pipeline(count: i64, fetch: send sync fn(i64) -> Middleware, terminal: Endpoint, ctx: Ctx) -> Response {
     return run_pipeline(count, fetch, terminal, ctx, None)
 }
 
-fn run_pipeline(count: i64, fetch: fn(i64) -> Middleware, terminal: Endpoint, ctx: Ctx, leases: StreamLeases) -> Response {
+fn run_pipeline(count: i64, fetch: send sync fn(i64) -> Middleware, terminal: Endpoint, ctx: Ctx, leases: StreamLeases) -> Response {
     let entry = Next {
         leases: leases,
         router: Router { base: 0, addr: 0 },
@@ -262,11 +266,11 @@ impl AccessLog {
         })
     }
 
-    pub fn with_sink(sink: fn(AccessLogEntry) -> void) -> Middleware {
+    pub fn with_sink(sink: send sync fn(AccessLogEntry) -> void) -> Middleware {
         return Middleware.Log(sink)
     }
 
-    fn apply(ctx: Ctx, next: Next, sink: fn(AccessLogEntry) -> void) -> Response {
+    fn apply(ctx: Ctx, next: Next, sink: send sync fn(AccessLogEntry) -> void) -> Response {
         let started = Instant.now()
         let method = ctx.method()
         let path = ctx.path()
@@ -304,11 +308,11 @@ impl Recovery {
         })
     }
 
-    pub fn with_fallback(fallback: fn(Ctx, WebError) -> Response) -> Middleware {
+    pub fn with_fallback(fallback: send sync fn(Ctx, WebError) -> Response) -> Middleware {
         return Middleware.Recover(fallback)
     }
 
-    fn apply(ctx: Ctx, next: Next, fallback: fn(Ctx, WebError) -> Response) -> Response {
+    fn apply(ctx: Ctx, next: Next, fallback: send sync fn(Ctx, WebError) -> Response) -> Response {
         if byte_len(ctx.method()) == 0 || byte_len(ctx.path()) == 0 {
             return fallback(ctx, WebError.BadRequest("malformed HTTP request"))
         }
@@ -371,6 +375,7 @@ impl BodyLimit {
 // ---------------------------------------------------------------------------
 
 /// Cross-Origin Resource Sharing policy configuration.
+@derive(Clone)
 pub struct CorsConfig {
     pub allow_origin: String,
     pub allow_methods: String,

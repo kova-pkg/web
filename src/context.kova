@@ -19,7 +19,7 @@ import std.http.types.{HttpMethod, HttpRequest, HttpResponse}
 import std.collections.{Vec}
 import std.http.server.{header_values, parse_cookie}
 import std.task.{Local, monotonic_now_ns}
-import std.text.{byte_address, byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_bool, parse_i64, starts_with, trim}
+import std.text.{byte_address, byte_at, byte_len, byte_slice, contains, copy_string, find_byte_offset, parse_bool, parse_i64, starts_with, trim}
 import std.validate.{Validate, ValidationErrors}
 
 const JSON_CONTENT_TYPE: String = "application/json; charset=utf-8"
@@ -79,26 +79,26 @@ impl WebError {
             WebError.Internal(_) => "internal_error",
             WebError.ServiceUnavailable(_) => "service_unavailable",
             WebError.GatewayTimeout(_) => "gateway_timeout",
-            WebError.Custom(_, code, _) => code,
+            WebError.Custom(_, code, _) => copy_string(code),
         }
     }
 
     pub fn message(self) -> String {
         return match self {
-            WebError.BadRequest(msg) => msg,
-            WebError.Unauthorized(msg) => msg,
-            WebError.Forbidden(msg) => msg,
-            WebError.NotFound(msg) => msg,
-            WebError.MethodNotAllowed(msg) => msg,
-            WebError.Conflict(msg) => msg,
-            WebError.PayloadTooLarge(msg) => msg,
-            WebError.UnprocessableEntity(msg) => msg,
+            WebError.BadRequest(msg) => copy_string(msg),
+            WebError.Unauthorized(msg) => copy_string(msg),
+            WebError.Forbidden(msg) => copy_string(msg),
+            WebError.NotFound(msg) => copy_string(msg),
+            WebError.MethodNotAllowed(msg) => copy_string(msg),
+            WebError.Conflict(msg) => copy_string(msg),
+            WebError.PayloadTooLarge(msg) => copy_string(msg),
+            WebError.UnprocessableEntity(msg) => copy_string(msg),
             WebError.ValidationFailed(_) => "request validation failed",
-            WebError.TooManyRequests(msg) => msg,
-            WebError.Internal(msg) => msg,
-            WebError.ServiceUnavailable(msg) => msg,
-            WebError.GatewayTimeout(msg) => msg,
-            WebError.Custom(_, _, msg) => msg,
+            WebError.TooManyRequests(msg) => copy_string(msg),
+            WebError.Internal(msg) => copy_string(msg),
+            WebError.ServiceUnavailable(msg) => copy_string(msg),
+            WebError.GatewayTimeout(msg) => copy_string(msg),
+            WebError.Custom(_, _, msg) => copy_string(msg),
         }
     }
 
@@ -148,7 +148,7 @@ impl WebError {
         b.field_str("message", self.message())
         match self {
             WebError.ValidationFailed(errors_json) => {
-                b.field_raw("errors", if errors_json == "" { "[]" } else { errors_json })
+                b.field_raw("errors", if errors_json == "" { "[]" } else { copy_string(errors_json) })
             },
             _ => {},
         }
@@ -301,9 +301,11 @@ impl Response {
         if let Ok(text) = data.to_str() {
             if byte_len(text) == data.len() {
                 self.body = text
+                self.binary = None
                 return self
             }
         }
+        self.body = ""
         self.binary = Some(ByteString.from_bytes(data))
         return self
     }
@@ -394,7 +396,7 @@ impl Response {
     pub fn headers_all(self, name: String) -> Vec[String] {
         let mut out = Vec[String].new()
         if web_same_ci(name, "content-type") && self.content_type != "" {
-            out.push(self.content_type)
+            out.push(copy_string(self.content_type))
         }
         let size = byte_len(self.headers)
         let nlen = byte_len(name)
@@ -450,19 +452,24 @@ fn kv_encoded_get(encoded: String, key: String) -> Option[String] {
     let mut found: Option[String] = None
     while pos < size {
         let Some(c1) = find_byte_offset(encoded, ":", pos) else { break }
-        let Some(klen) = parse_i64(byte_slice(encoded, pos, c1)) else { break }
-        let k_start = c1 + 1
-        let k_end = k_start + klen
-        if k_end > size { break }
-        let Some(c2) = find_byte_offset(encoded, ":", k_end) else { break }
-        let Some(vlen) = parse_i64(byte_slice(encoded, k_end, c2)) else { break }
-        let v_start = c2 + 1
-        let v_end = v_start + vlen
-        if v_end > size { break }
-        if byte_slice(encoded, k_start, k_end) == key {
-            found = Some(byte_slice(encoded, v_start, v_end))
+        if let Some(klen) = parse_i64(byte_slice(encoded, pos, c1)) {
+            if klen < 0 { break }
+            let k_start = c1 + 1
+            let k_end = k_start + klen
+            if k_end > size { break }
+            let Some(c2) = find_byte_offset(encoded, ":", k_end) else { break }
+            let Some(vlen) = parse_i64(byte_slice(encoded, k_end, c2)) else { break }
+            if vlen < 0 { break }
+            let v_start = c2 + 1
+            let v_end = v_start + vlen
+            if v_end > size { break }
+            if byte_slice(encoded, k_start, k_end) == key {
+                found = Some(byte_slice(encoded, v_start, v_end))
+            }
+            pos = v_end
+        } else {
+            break
         }
-        pos = v_end
     }
     return found
 }
@@ -756,7 +763,7 @@ pub struct Ctx {
     pub peer_ip: String = "",
     clock: Option[VirtualClock] = None,
     scoped_time: Option[i64] = None,
-    incoming: Option[HttpBodyReader] = None,
+    incoming: Option[*mut HttpBodyReader] = None,
     upload_limit: i64 = -1,
     negotiated: String = "",
     pub raw_method: String,
@@ -804,16 +811,44 @@ impl VirtualClock {
 }
 
 impl Ctx {
-    pub fn with_clock(mut self, clock: VirtualClock) -> Ctx {
-        self.clock = Some(clock)
-        self.started_ns = clock.ticks.get()
-        return self
+    fn snapshot(self) -> Ctx {
+        return Ctx {
+            peer_ip: self.peer_ip,
+            clock: self.clock,
+            scoped_time: self.scoped_time,
+            incoming: self.incoming,
+            upload_limit: self.upload_limit,
+            negotiated: self.negotiated,
+            raw_method: self.raw_method,
+            raw_path: self.raw_path,
+            raw_query_str: self.raw_query_str,
+            raw_headers: self.raw_headers,
+            raw_body_len: self.raw_body_len,
+            buffered_body: self.buffered_body,
+            body_utf8: self.body_utf8,
+            body_is_utf8: self.body_is_utf8,
+            params: self.params,
+            queries: self.queries,
+            request_id: self.request_id,
+            started_ns: self.started_ns,
+            deadline_ns: self.deadline_ns,
+            state_bag: self.state_bag,
+            stream_slot: self.stream_slot,
+        }
     }
 
-    fn with_scoped_time(mut self, ns: i64) -> Ctx {
-        self.scoped_time = Some(ns)
-        self.started_ns = ns
-        return self
+    pub fn with_clock(self, clock: VirtualClock) -> Ctx {
+        let mut next = self.snapshot()
+        next.clock = Some(clock)
+        next.started_ns = clock.ticks.get()
+        return next
+    }
+
+    fn with_scoped_time(self, ns: i64) -> Ctx {
+        let mut next = self.snapshot()
+        next.scoped_time = Some(ns)
+        next.started_ns = ns
+        return next
     }
 
     pub fn now_ns(self) -> i64 {
@@ -828,20 +863,21 @@ impl Ctx {
         return unix_now_secs()
     }
 
-    fn with_upload(mut self, reader: HttpBodyReader, limit: i64) -> Ctx {
-        self.incoming = Some(reader)
-        self.upload_limit = limit
-        self.raw_body_len = parse_i64(self.header("content-length") ?? "0") ?? 0
-        self.body_is_utf8 = false
-        return self
+    fn with_upload(self, reader: *mut HttpBodyReader, limit: i64) -> Ctx {
+        let mut next = self.snapshot()
+        next.incoming = Some(reader)
+        next.upload_limit = limit
+        next.raw_body_len = parse_i64(self.header("content-length") ?? "0") ?? 0
+        next.body_is_utf8 = false
+        return next
     }
 
     fn limit_upload(self, limit: i64) -> Ctx {
-        let mut ctx = self
-        if ctx.upload_limit < 0 || limit < ctx.upload_limit {
-            ctx.upload_limit = limit
+        let mut next = self.snapshot()
+        if next.upload_limit < 0 || limit < next.upload_limit {
+            next.upload_limit = limit
         }
-        return ctx
+        return next
     }
 
     /// Consume the live body once, within the request handler.
@@ -855,17 +891,22 @@ impl Ctx {
         if let Some(data) = self.buffered_body {
             return MultipartParser.open_buffer(content_type, None, data, bound)
         }
-        return MultipartParser.open(content_type, self.incoming, self.body_utf8, bound)
+        if let Some(reader) = self.incoming {
+            return MultipartParser.open_stream(content_type, reader, bound)
+        }
+        return MultipartParser.open(content_type, None, self.body_utf8, bound)
     }
 
-    pub fn with_alpn(mut self, protocol: String) -> Ctx {
-        self.negotiated = protocol
-        return self
+    pub fn with_alpn(self, protocol: String) -> Ctx {
+        let mut next = self.snapshot()
+        next.negotiated = protocol
+        return next
     }
 
-    fn with_stream_slot(mut self, slot: Option[*mut Option[Ctx]]) -> Ctx {
-        self.stream_slot = slot
-        return self
+    fn with_stream_slot(self, slot: Option[*mut Option[Ctx]]) -> Ctx {
+        let mut next = self.snapshot()
+        next.stream_slot = slot
+        return next
     }
 
     pub fn alpn(self) -> Option[String] {
@@ -1086,19 +1127,19 @@ impl Ctx {
     }
 
     pub fn with_params(self, params: RouteParams) -> Ctx {
-        let mut next = self
+        let mut next = self.snapshot()
         next.params = params
         return next
     }
 
     pub fn with_request_id(self, id: String) -> Ctx {
-        let mut next = self
+        let mut next = self.snapshot()
         next.request_id = id
         return next
     }
 
     pub fn with_deadline_ns(self, deadline_ns: i64) -> Ctx {
-        let mut next = self
+        let mut next = self.snapshot()
         if next.deadline_ns == 0 || (deadline_ns > 0 && deadline_ns < next.deadline_ns) {
             next.deadline_ns = deadline_ns
         }
@@ -1120,7 +1161,7 @@ impl Ctx {
 
     /// Stores a string value in per-request state (immutable builder style).
     pub fn with_state(self, key: String, value: String) -> Ctx {
-        let mut next = self
+        let mut next = self.snapshot()
         next.state_bag = next.state_bag.set(key, value)
         return next
     }

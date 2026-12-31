@@ -6,6 +6,7 @@ import std.fmt.{fmt_i64}
 import std.bytes.{Bytes}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.validate.{validate}
+import web
 import web.{
     json_schema, OpenApiInfo, RouteMeta, Jwk, Jwks, JwtAuth, jwt_sign, SessionStore,
     SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response,
@@ -14,28 +15,28 @@ import web.{
 
 @test("TestApp dispatches extractors and observes the exact virtual timeout boundary")
 fn test_clock_pipeline() {
-    let clock = VirtualClock.new(100)
+    let clock = web.VirtualClock.new(100)
     defer clock.destroy()
-    let r = Router.new()
+    let r = web.Router.new()
     defer r.destroy()
-    let _ = r.use_middleware(Timeout.new(Duration.from_secs(2)))
+    let _ = r.use_middleware(web.Timeout.new(Duration.from_secs(2)))
     let _ = r.post("/a/:id", |ctx: Ctx| -> Response {
         if ctx.header("slow") == Some("yes") { clock.advance(Duration.from_secs(2)) }
-        return Response.ok_text((ctx.param("id") ?? "") + ctx.query_or("q", "") + (ctx.body_text_raw() catch { "" }))
+        return web.Response.ok_text((ctx.param("id") ?? "") + ctx.query_or("q", "") + (ctx.body_text_raw() catch { "" }))
     })
-    let app = TestApp.new(r).with_clock(clock)
+    let app = web.TestApp.new(r).with_clock(clock)
     assert_msg(app.post("/a/x?q=y").json("{}").send().body == "xy{}", "dispatch")
     assert_msg(app.post("/a/x").header("slow", "yes").send().status == 504, "deadline")
 }
 
 @test("Trusted hops, CSRF and response policies cover the same pipeline")
 fn test_guards() {
-    let router = Router.new()
+    let router = web.Router.new()
     defer router.destroy()
-    let _ = router.use_middleware(SecurityHeaders.new()).use_middleware(RealIp.new("10.0.0.0/8")).use_middleware(CsrfGuard.new())
-    let _ = router.get("/", |c: Ctx| -> Response { return Response.ok_text(c.state("real_ip") ?? "") })
-    let _ = router.post("/", |c: Ctx| -> Response { return Response.ok_text("ok") })
-    let app = TestApp.new(router)
+    let _ = router.use_middleware(web.SecurityHeaders.new()).use_middleware(web.RealIp.new("10.0.0.0/8")).use_middleware(web.CsrfGuard.new())
+    let _ = router.get("/", |c: Ctx| -> Response { return web.Response.ok_text(c.state("real_ip") ?? "") })
+    let _ = router.post("/", |c: Ctx| -> Response { return web.Response.ok_text("ok") })
+    let app = web.TestApp.new(router)
     let req = app.get("/").header("X-Forwarded-For", "1.1.1.1, 203.0.113.5, 10.0.0.2")
     assert_msg(req.peer("10.0.0.1").send().body == "203.0.113.5", "trusted")
     assert_msg(req.peer("203.0.113.9").send().body == "203.0.113.9", "untrusted")
@@ -56,18 +57,18 @@ fn test_guards() {
 
 @test("Signed session rejects tampering and expires at virtual TTL")
 fn test_signed_session() {
-    let store = SessionStore.new("0123456789abcdef0123456789abcdef", 60)
-    let clock = VirtualClock.new(500)
+    let store = web.SessionStore.new("0123456789abcdef0123456789abcdef", 60)
+    let clock = web.VirtualClock.new(500)
     defer clock.destroy()
-    let router = Router.new()
+    let router = web.Router.new()
     defer router.destroy()
-    let _ = router.use_middleware(SessionMiddleware.new(store))
+    let _ = router.use_middleware(web.SessionMiddleware.new(store))
     let _ = router.get("/", |ctx: Ctx| -> Response {
-        return store.save(ctx, Response.ok_text(ctx.state("session") ?? "guest"), "user")
+        return store.save(ctx, web.Response.ok_text(ctx.state("session") ?? "guest"), "user")
     })
     let token = store.cookie.sign("user", 500)
     assert_msg(store.cookie.verify(token + "a", 500) == None, "tampered")
-    let req = TestApp.new(router).with_clock(clock).get("/").header("Cookie", "__Host-session=" + token)
+    let req = web.TestApp.new(router).with_clock(clock).get("/").header("Cookie", "__Host-session=" + token)
     let first = req.send()
     assert_msg(first.body == "user" && contains(first.headers, token + "; Path=/; Max-Age=60; SameSite=Lax; HttpOnly; Secure"), "signed session")
     clock.advance(Duration.from_secs(60))
@@ -78,15 +79,15 @@ fn test_signed_session() {
 fn test_jwt() {
     let seed = Bytes.from_str("0123456789abcdef0123456789abcdef") catch { assert_msg(false, "seed"); return }
     defer seed.drop()
-    let Some(key) = Jwk.from_seed("one", seed) else { assert_msg(false, "derive"); return }
+    let Some(key) = web.Jwk.from_seed("one", seed) else { assert_msg(false, "derive"); return }
     let keys = Jwks { keys: [key] }
-    let clock = VirtualClock.new(300)
+    let clock = web.VirtualClock.new(300)
     defer clock.destroy()
-    let router = Router.new()
+    let router = web.Router.new()
     defer router.destroy()
-    let _ = router.use_middleware(JwtAuth.new(keys, "auth", "api"))
-    let _ = router.get("/", |c: Ctx| -> Response { return Response.ok_json(c.state("jwt_claims") ?? "") })
-    let req = TestApp.new(router).with_clock(clock).get("/")
+    let _ = router.use_middleware(web.JwtAuth.new(keys, "auth", "api"))
+    let _ = router.get("/", |c: Ctx| -> Response { return web.Response.ok_json(c.state("jwt_claims") ?? "") })
+    let req = web.TestApp.new(router).with_clock(clock).get("/")
     let claims = "{\"iss\":\"auth\",\"aud\":[\"other\",\"api\"],\"iat\":299,\"nbf\":300,\"exp\":301,\"sub\":\"alice\"}"
     let token = jwt_sign("one", seed, claims) ?? ""
     let bearer = req.header("Authorization", "Bearer " + token)
@@ -116,14 +117,14 @@ fn test_jwt() {
 
 @test("OpenAPI merges templated methods, metadata and component references")
 fn test_contract() {
-    let r = Router.new()
+    let r = web.Router.new()
     defer r.destroy()
-    let _ = r.get("/items/:id", |c: Ctx| -> Response { return Response.ok_json("{}") })
+    let _ = r.get("/items/:id", |c: Ctx| -> Response { return web.Response.ok_json("{}") })
         .describe(RouteMeta { summary: "Get item", operation_id: "getItem", tags: "items,read",
             response_schema: "Item", security: "bearerAuth" })
-    let _ = r.post("/items/{id}", |c: Ctx| -> Response { return Response.no_content() })
+    let _ = r.post("/items/{id}", |c: Ctx| -> Response { return web.Response.no_content() })
         .describe(RouteMeta { request_schema: "Item", responses: "{\"204\":{\"description\":\"Saved\"}}" })
-    let _ = r.patch("/items/{itemKey}", |c: Ctx| -> Response { return Response.no_content() })
+    let _ = r.patch("/items/{itemKey}", |c: Ctx| -> Response { return web.Response.no_content() })
         .describe(RouteMeta { operation_id: "updateItem" })
     let info = OpenApiInfo { title: "Items", version: "1", schemas: "{\"Item\":{\"type\":\"object\"}}" }
     let doc = r.openapi_json(info)
@@ -136,18 +137,18 @@ fn test_contract() {
         "getItem", "requestBody", "#/components/schemas/Item", "securitySchemes", "bearerAuth", "Saved"]
     for part in expected { assert_msg(contains(doc, part), part) }
     let _ = r.serve_openapi("/openapi.json", info)
-    assert_msg(TestApp.new(r).get("/openapi.json").send().body == doc, "snapshot")
+    assert_msg(web.TestApp.new(r).get("/openapi.json").send().body == doc, "snapshot")
 }
 
 @test("OpenAPI diagnoses overlapping wildcard and single-segment GET operations")
 fn test_contract_wildcard_overlap() {
-    let r = Router.new()
+    let r = web.Router.new()
     defer r.destroy()
-    let _ = r.get("/files/*rest", |c: Ctx| -> Response { return Response.ok_text("tree") })
+    let _ = r.get("/files/*rest", |c: Ctx| -> Response { return web.Response.ok_text("tree") })
         .describe(RouteMeta { operation_id: "getTree" })
-    let _ = r.get("/files/:id", |c: Ctx| -> Response { return Response.ok_text("file") })
+    let _ = r.get("/files/:id", |c: Ctx| -> Response { return web.Response.ok_text("file") })
         .describe(RouteMeta { operation_id: "getFile" })
-    let app = TestApp.new(r)
+    let app = web.TestApp.new(r)
     assert_msg(app.get("/files/a").send().body == "file", "single segment")
     assert_msg(app.get("/files/a/b").send().body == "tree", "nested path")
     let doc = r.openapi_json(OpenApiInfo { title: "Files", version: "1" })
@@ -158,13 +159,13 @@ fn test_contract_wildcard_overlap() {
 
 @test("OpenAPI merges methods under one path even when capture names coincide")
 fn test_contract_wildcard_methods() {
-    let r = Router.new()
+    let r = web.Router.new()
     defer r.destroy()
-    let _ = r.get("/files/{id}", |c: Ctx| -> Response { return Response.no_content() })
+    let _ = r.get("/files/{id}", |c: Ctx| -> Response { return web.Response.no_content() })
         .describe(RouteMeta { operation_id: "getFile" })
-    let _ = r.post("/files/*id", |c: Ctx| -> Response { return Response.no_content() })
+    let _ = r.post("/files/*id", |c: Ctx| -> Response { return web.Response.no_content() })
         .describe(RouteMeta { operation_id: "postTree" })
-    let _ = r.patch("/files/*rest", |c: Ctx| -> Response { return Response.no_content() })
+    let _ = r.patch("/files/*rest", |c: Ctx| -> Response { return web.Response.no_content() })
         .describe(RouteMeta { operation_id: "patchTree" })
     let doc = r.openapi_json(OpenApiInfo { title: "Files", version: "1" })
     let parts = split_vec(doc, "\"/files/{id}\":")
@@ -200,15 +201,15 @@ fn test_schema() {
 
 @test("Nested Local.with clock snapshots restore outer time and remain isolated")
 fn test_scoped_clock() {
-    let r = Router.new()
+    let r = web.Router.new()
     defer r.destroy()
-    let _ = r.get("/", |c: Ctx| -> Response { return Response.ok_text(fmt_i64(c.unix_seconds())) })
-    let clock = VirtualClock.new(123)
+    let _ = r.get("/", |c: Ctx| -> Response { return web.Response.ok_text(fmt_i64(c.unix_seconds())) })
+    let clock = web.VirtualClock.new(123)
     defer clock.destroy()
-    let slot = VirtualClock.slot()
+    let slot = web.VirtualClock.slot()
     let app = slot.with(clock.timestamp_ns(), || {
-        let _ = slot.with(124000000000, || { return TestApp.new(r) })
-        return TestApp.new(r)
+        let _ = slot.with(124000000000, || { return web.TestApp.new(r) })
+        return web.TestApp.new(r)
     })
     clock.advance(Duration.from_secs(2))
     assert_msg(app.with_clock(clock).get("/").send().body == "125", "explicit clock takes priority")
@@ -230,14 +231,14 @@ impl JsonBody for EchoMessage {
 
 @test("TestApp round trips a typed DTO through group middleware and a fallible extractor")
 fn test_typed_client() {
-    let r = Router.new()
+    let r = web.Router.new()
     defer r.destroy()
-    let group = r.group("/v1").layer(SecurityHeaders.new())
+    let group = r.group("/v1").layer(web.SecurityHeaders.new())
     let _ = group.post_try("/echo", |c: Ctx| -> Result[Response, WebError] {
         let msg = c.json[EchoMessage]()?
-        return Ok(Response.ok_json(msg.to_json()))
+        return Ok(web.Response.ok_json(msg.to_json()))
     })
-    let req = TestApp.new(r).post("/v1/echo")
+    let req = web.TestApp.new(r).post("/v1/echo")
     assert_msg(req.json("{").send().status == 400, "malformed")
     let res = req.json("{\"value\":\"ok\"}").send()
     assert_msg(res.header("x-frame-options") == Some("DENY"), "group middleware")
@@ -247,18 +248,18 @@ fn test_typed_client() {
 
 @test("TestApp preserves non-UTF-8 multipart file bytes")
 fn test_binary_upload() {
-    let r = Router.new()
+    let r = web.Router.new()
     defer r.destroy()
     let _ = r.post("/upload", |ctx: Ctx| -> Response {
-        let mut parser = ctx.multipart(MultipartLimits {}) catch { return Response.text(400, "open") }
-        let _ = parser.next_part() catch { return Response.text(400, "part") }
-        let chunk = parser.read_chunk() catch { return Response.text(400, "chunk") }
-        let Some(move data) = chunk else { return Response.text(400, "empty") }
+        let mut parser = ctx.multipart(MultipartLimits {}) catch { return web.Response.text(400, "open") }
+        let _ = parser.next_part() catch { return web.Response.text(400, "part") }
+        let chunk = parser.read_chunk() catch { return web.Response.text(400, "chunk") }
+        let Some(move data) = chunk else { return web.Response.text(400, "empty") }
         defer data.drop()
         if data.len() != 2 || data.at(0) != Some(255) || data.at(1) != Some(0) {
-            return Response.text(400, "corrupt")
+            return web.Response.text(400, "corrupt")
         }
-        return Response.no_content()
+        return web.Response.no_content()
     })
     let mut body = Bytes.from_str("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n") catch {
         assert_msg(false, "body"); return
@@ -267,7 +268,7 @@ fn test_binary_upload() {
     body.push_byte(255) catch { assert_msg(false, "byte") }
     body.push_byte(0) catch { assert_msg(false, "nul") }
     body.append_str("\r\n--x--\r\n") catch { assert_msg(false, "boundary") }
-    let response = TestApp.new(r).post("/upload").header("Content-Type", "multipart/form-data; boundary=x")
+    let response = web.TestApp.new(r).post("/upload").header("Content-Type", "multipart/form-data; boundary=x")
         .bytes(body).send()
     assert_msg(response.status == 204, response.body)
 }
