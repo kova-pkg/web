@@ -118,8 +118,12 @@ impl MultipartParser {
             }
             // Read at most one byte beyond the budget to distinguish EOF.
             let left = self.limits.max_total_bytes - self.total
+            if left < 0 {
+                self.exceeded = true
+                return Err(MultipartError.TooLarge)
+            }
             let cap = if left < 8192 { left + 1 } else { 8192 }
-            let n = source.read_block(mut self.buffer, ByteSize.b(builtin.to[u64](cap))) catch {
+            let n = source.read_block(mut self.buffer, ByteSize.b(builtin.lossy_to[u64](cap))) catch {
                 return Err(MultipartError.ReadFailed)
             }
             self.reader = Some(source)
